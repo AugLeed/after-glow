@@ -4,6 +4,7 @@ import Foundation
 
 /// 总装：键盘 → 隐私判定 → 光标定位 → 视觉/音效 → 提醒。
 /// 这是唯一持有各子系统的对象，AppDelegate 只负责菜单与设置窗口。
+@MainActor
 public final class AfterglowCoordinator {
     private let settings: AppSettings
     private let keyboard = KeyboardMonitor()
@@ -25,6 +26,8 @@ public final class AfterglowCoordinator {
     private var cancellables: Set<AnyCancellable> = []
     private var started = false
     private var lastCaretSecure = false
+    private var lastPreviewAcceptedAt: TimeInterval?
+    private let previewDebounceInterval: TimeInterval = 0.2
 
     public init(settings: AppSettings) {
         self.settings = settings
@@ -88,13 +91,12 @@ public final class AfterglowCoordinator {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.handleBecameActive()
+            Task { @MainActor in self?.handleBecameActive() }
         }
     }
 
-    deinit {
-        stop()
-    }
+    // 不在 deinit 调 stop()：stop 是 @MainActor 隔离的，deinit 无法保证在主 Actor 上执行。
+    // AppDelegate.applicationWillTerminate 会显式调用 stop()，各子系统自身 deinit 也会释放资源。
 
     public var todayKeystrokes: Int { keystrokes.todayCount() }
 
@@ -106,8 +108,15 @@ public final class AfterglowCoordinator {
         handleBecameActive()
     }
 
-    /// 试听走非阻塞入口：主线程不碰 AVAudioEngine。
+    /// 试听走非阻塞入口：主线程不碰 AVAudioEngine；连点防抖，避免叠加调度触发真机异常。
     public func previewSound(_ sound: SoundID) {
+        let now = Date.timeIntervalSinceReferenceDate
+        guard AudioPreviewDebounce.shouldAccept(
+            lastAcceptedAt: lastPreviewAcceptedAt,
+            now: now,
+            interval: previewDebounceInterval
+        ) else { return }
+        lastPreviewAcceptedAt = now
         sounds.preview(sound)
     }
 
@@ -139,7 +148,7 @@ public final class AfterglowCoordinator {
         retryStartIfReady()
 
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.pollPermissions()
+            Task { @MainActor in self?.pollPermissions() }
         }
         RunLoop.main.add(permissionTimer!, forMode: .common)
 
@@ -254,7 +263,7 @@ public final class AfterglowCoordinator {
     private func startRenderLoop() {
         guard renderTimer == nil else { return }
         let timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            self?.renderTick()
+            Task { @MainActor in self?.renderTick() }
         }
         RunLoop.main.add(timer, forMode: .common)
         renderTimer = timer

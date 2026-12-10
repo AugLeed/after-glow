@@ -1,0 +1,4 @@
+module AfterglowAudioBridge {
+    header "AVAudioPlayerNode+SafeSchedule.h"
+    export *
+}

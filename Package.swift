@@ -9,7 +9,19 @@ let package = Package(
         .library(name: "AfterglowKit", targets: ["AfterglowKit"]),
     ],
     targets: [
-        .target(name: "AfterglowKit", path: "Sources/AfterglowKit"),
+        // ObjC @try/@catch 桥接：Swift 的 scheduleBuffer 不 throws，
+        // 底层抛的是 NSException，只能靠 Objective-C 捕获后转成 NSError。
+        .target(
+            name: "AfterglowAudioBridge",
+            path: "Sources/AfterglowAudioBridge",
+            publicHeadersPath: "include",
+            linkerSettings: [.linkedFramework("AVFoundation", .when(platforms: [.macOS]))]
+        ),
+        .target(
+            name: "AfterglowKit",
+            dependencies: ["AfterglowAudioBridge"],
+            path: "Sources/AfterglowKit"
+        ),
         .executableTarget(
             name: "Afterglow",
             dependencies: ["AfterglowKit"],
@@ -17,7 +29,7 @@ let package = Package(
         ),
         .testTarget(
             name: "AfterglowKitTests",
-            dependencies: ["AfterglowKit"],
+            dependencies: ["AfterglowKit", "AfterglowAudioBridge"],
             path: "Tests/AfterglowKitTests"
         ),
     ]

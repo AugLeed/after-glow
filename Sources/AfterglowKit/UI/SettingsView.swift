@@ -7,6 +7,7 @@ public struct SettingsView: View {
     @ObservedObject public var diagnostics: AppDiagnostics
     private let coordinator: AfterglowCoordinator
     @State private var newReminderName: String = ""
+    @Environment(\.scenePhase) private var scenePhase
 
     public init(settings: AppSettings, coordinator: AfterglowCoordinator) {
         self.settings = settings
@@ -152,6 +153,7 @@ public struct SettingsView: View {
             switch reason {
             case .engineStartFailed: return "声音暂不可用：音频设备忙，可稍后重试"
             case .configurationChange: return "音频设备已变化，正在重新配置…"
+            case .scheduleFailed: return "声音暂不可用：调度失败（已重试一次），请点「重试音频」"
             }
         }
     }
@@ -218,10 +220,11 @@ public struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 sectionTitle("隐私红线", subtitle: "看得见的克制，也是可以审计的实现")
+                // 读 @Published 的 permissions.state 派生，而不是静态计算属性——后者不触发 SwiftUI 刷新。
                 HStack {
-                    Image(systemName: PermissionCoordinator.isAccessibilityGranted
+                    Image(systemName: PermissionDisplay.accessibilityGranted(for: permissions.state)
                           ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                    Text(PermissionCoordinator.isAccessibilityGranted
+                    Text(PermissionDisplay.accessibilityGranted(for: permissions.state)
                          ? "辅助功能：已授予" : "辅助功能：未授予")
                 }
                 Button("打开系统设置 · 辅助功能") {
@@ -229,9 +232,9 @@ public struct SettingsView: View {
                 }
 
                 HStack {
-                    Image(systemName: PermissionCoordinator.isInputMonitoringGranted
+                    Image(systemName: PermissionDisplay.inputMonitoringGranted(for: permissions.state)
                           ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                    Text(PermissionCoordinator.isInputMonitoringGranted
+                    Text(PermissionDisplay.inputMonitoringGranted(for: permissions.state)
                          ? "输入监控：已授予"
                          : "输入监控：未授予（需在系统设置添加本应用，可能需重启）")
                 }
@@ -243,6 +246,27 @@ public struct SettingsView: View {
                 }
                 Text("当前权限状态：\(permissions.state.rawValue)")
                     .font(.caption).foregroundColor(.secondary)
+
+                if permissions.reAuthorizationNeeded {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("检测到代码签名变化（ad-hoc 重签），系统授权条目可能已失效，需重新授权：")
+                            .font(.caption).foregroundColor(.orange)
+                        Text(PermissionCoordinator.reAuthorizationGuidance)
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                }
+                if PermissionDisplay.needsRestart(for: permissions.state) {
+                    Text("需重启：删除旧条目后请完全退出 App 再打开，否则系统不会加载新的授权条目。")
+                        .font(.caption2).foregroundColor(.orange)
+                }
+
+                #if DEBUG
+                DisclosureGroup("权限诊断（仅 DEBUG）") {
+                    Text(permissions.debugDiagnosticsSummary(scenePhase: "\(scenePhase)"))
+                        .font(.system(size: 10, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                #endif
 
                 Divider()
                 Text("今日击键数").font(.headline)
@@ -279,6 +303,16 @@ public struct SettingsView: View {
                 }
             }
             .padding(20)
+        }
+        .onAppear {
+            permissions.refresh()
+            permissions.detectReSign()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                permissions.refresh()
+                permissions.detectReSign()
+            }
         }
     }
 

@@ -1,5 +1,9 @@
+import AppKit
 import AVFoundation
+import CoreAudio
 import Foundation
+
+import AfterglowAudioBridge
 
 public enum SoundID: String, Codable, CaseIterable, Identifiable {
     case dewdrop      // 露滴
@@ -143,6 +147,7 @@ public enum SoundSynthesis {
 public enum AudioFailure: String, Codable, CaseIterable, Equatable, Sendable {
     case engineStartFailed
     case configurationChange
+    case scheduleFailed
 }
 
 /// 音频状态机，取代 `try? engine.start()` 的静默失败。
@@ -167,6 +172,28 @@ public enum AudioStatus: Equatable, Sendable {
     }
 }
 
+/// 引擎内部状态：调度准入只看这里，不再只看 `engine.isRunning`。
+///
+/// 真机崩溃的根因就是 `engine.isRunning == true` 但 `playerNode.isPlaying == false`
+/// 时直接 scheduleBuffer，AVFAudio 内部抛 ObjC NSException 导致 SIGABRT。
+public enum AudioEngineState: String, Equatable, Sendable {
+    case stopped
+    case preparing
+    case playing
+    case failed
+}
+
+/// 调度准入闸门（纯函数，可单测）：只有 playing 状态且引擎与节点同时运行才允许调度。
+public enum AudioSchedulingGate {
+    public static func canSchedule(
+        state: AudioEngineState,
+        engineRunning: Bool,
+        nodePlaying: Bool
+    ) -> Bool {
+        state == .playing && engineRunning && nodePlaying
+    }
+}
+
 /// 仅计数的可观测指标，不含任何内容 / 时间戳。
 /// 去重判定纯函数，便于单测（实际状态仍在音频队列内）。
 public enum AudioDedupe {
@@ -186,23 +213,35 @@ public struct AudioCounters: Equatable, Sendable {
     public var startFailures: Int = 0
     public var configChanges: Int = 0
     public var previewDropped: Int = 0
+    public var scheduleExceptions: Int = 0
+    public var scheduleRetries: Int = 0
     public init() {}
+}
+
+/// 试听连点抑制（纯函数，可单测）。
+public enum AudioPreviewDebounce {
+    public static func shouldAccept(lastAcceptedAt: TimeInterval?, now: TimeInterval, interval: TimeInterval) -> Bool {
+        guard let last = lastAcceptedAt else { return true }
+        return now - last >= interval
+    }
 }
 
 /// 基于 AVAudioEngine 的实时播放。
 ///
-/// 本轮修复（清水方案）：
-/// - 缓冲渲染、引擎创建与 `engine.start()` 全部离开主线程，在串行音频队列完成；
-/// - `try?` 改为 `do/catch` + 状态机，失败可观测且带退避重试；
-/// - 监听 `AVAudioEngineConfigurationChange`，设备切换（AirPods）防抖后重建图；
-/// - `play` / `preview` 非阻塞；试听在引擎就绪后补播，敲击音效过时即丢；
-/// - 音量 / 静音在锁内存值、队列内应用；去重也在队列内，避免数据竞争。
+/// 本轮修复（清水方案 v0.1.2）：
+/// - 引擎内部状态机：只有 `.playing`（engine.isRunning && player.isPlaying 同时成立）才允许调度；
+/// - 所有 schedule / start / play / stop 串行到同一条 audioQueue；
+/// - 监听引擎配置变化、CoreAudio 默认输出设备变化、回前台与唤醒，变化即 invalidate + 重建；
+/// - scheduleBuffer 经 ObjC @try/@catch 桥接（Swift do/catch 抓不住 NSException），
+///   失败重建后重试一次，仍失败进 `.failed` 并回调 UI，绝不崩溃；
+/// - 试听入口由 Coordinator 做 debounce，防连点叠加。
 public final class SoundEngine {
 
     private let audioQueue = DispatchQueue(label: "com.afterglow.audio.io", qos: .userInitiated)
     private let stateLock = NSLock()
 
     private var status: AudioStatus = .idle
+    private var engineState: AudioEngineState = .stopped
     private var counters = AudioCounters()
     private var storedStatusHandler: ((AudioStatus, AudioCounters) -> Void)?
 
@@ -213,10 +252,21 @@ public final class SoundEngine {
     private var currentMuted = false
     private var lastPlayed: [SoundID: TimeInterval] = [:]
     private var pendingPreview: SoundID?
+    private var pendingRetry: (sound: SoundID, isPreview: Bool)?
     private var preparing = false
     private var startToken = 0
     private var configWorkItem: DispatchWorkItem?
+
     private var configObserver: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var deviceAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
 
     public init() {
         // 纯函数合成放后台，主线程零阻塞。
@@ -229,9 +279,10 @@ public final class SoundEngine {
             self.stateLock.lock()
             self.buffers = rendered
             self.stateLock.unlock()
-            self.prepareEngine()
+            self.prepareAndStart()
         }
 
+        // 引擎图变化（采样率 / 输出格式变化）是 macOS 上 AVAudioSession routeChange 的等价信号。
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: nil,
@@ -240,12 +291,69 @@ public final class SoundEngine {
             guard let self else { return }
             self.audioQueue.async { self.handleConfigurationChange() }
         }
+
+        // 回前台 / 唤醒后重建：对应方案里的“回前台再重建”与打断恢复。
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.audioQueue.async { self.handleConfigurationChange() }
+        }
+        wakeObserver = NotificationCenter.default.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.audioQueue.async { self.handleConfigurationChange() }
+        }
+        sleepObserver = NotificationCenter.default.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.audioQueue.async { self.handleConfigurationChange() }
+        }
+
+        // 耳机拔插 / 蓝牙切换：直接监听 CoreAudio 默认输出设备变化，
+        // 比只等引擎配置变化更早拿到信号（AVAudioSession 的 routeChange/interruption 在 macOS 不可用）。
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.audioQueue.async { self.handleConfigurationChange() }
+        }
+        deviceListenerBlock = block
+        _ = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &deviceAddress,
+            audioQueue,
+            block
+        )
     }
 
     deinit {
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
-        player?.stop()
-        engine?.stop()
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+        if let wakeObserver { NotificationCenter.default.removeObserver(wakeObserver) }
+        if let sleepObserver { NotificationCenter.default.removeObserver(sleepObserver) }
+        if let deviceListenerBlock {
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &deviceAddress,
+                audioQueue,
+                deviceListenerBlock
+            )
+        }
+        // deinit 触发时已无外部强引用，audioQueue 内的 block 都只持有 weak self；
+        // 这里只捕获引擎/节点对象本身，把它们送回 audioQueue 串行停止。
+        let oldEngine = engine
+        let oldPlayer = player
+        audioQueue.async {
+            oldPlayer?.stop()
+            oldEngine?.stop()
+        }
     }
 
     // MARK: - 可观测
@@ -270,6 +378,12 @@ public final class SoundEngine {
         stateLock.lock()
         defer { stateLock.unlock() }
         return status
+    }
+
+    public var currentEngineState: AudioEngineState {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return engineState
     }
 
     public var currentCounters: AudioCounters {
@@ -373,55 +487,97 @@ public final class SoundEngine {
     }
 
     private func playOnAudioQueue(_ sound: SoundID, isPreview: Bool) {
+        schedule(sound, isPreview: isPreview, allowRetry: true)
+    }
+
+    /// 唯一的调度入口，必须在 audioQueue 上执行。
+    private func schedule(_ sound: SoundID, isPreview: Bool, allowRetry: Bool) {
         stateLock.lock()
         guard let player, let engine, let buffer = buffers[sound] else {
-            if isPreview {
-                pendingPreview = sound
-            } else {
-                counters.previewDropped += 1
-            }
+            stashWhenNotReadyLocked(sound, isPreview: isPreview)
             let current = status
             let needsPrepare = !preparing
             stateLock.unlock()
             publish()
-            if needsPrepare, case .idle = current { prepareEngine() }
+            if needsPrepare, case .idle = current { prepareAndStart() }
             return
         }
 
-        guard engine.isRunning else {
-            if isPreview {
-                pendingPreview = sound
-            } else {
-                counters.previewDropped += 1
-            }
+        // 状态机前置拦截：engine.isRunning 单独成立不够，节点必须真的在 play。
+        guard AudioSchedulingGate.canSchedule(
+            state: engineState,
+            engineRunning: engine.isRunning,
+            nodePlaying: player.isPlaying
+        ) else {
+            stashWhenNotReadyLocked(sound, isPreview: isPreview)
+            let terminal = engineState == .failed
             stateLock.unlock()
-            publish()
-            prepareEngine()
+            // 已进 .failed 时不再由每次敲击触发重建，交给 UI 的「重试音频」显式恢复。
+            if !terminal { invalidateAndRebuild(reason: .configurationChange) }
             return
         }
         stateLock.unlock()
 
-        player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+        // NSException 在这里被 ObjC @try/@catch 转成 NSError，不会冒泡到 Swift。
+        var nsError: NSError?
+        let scheduled = AGSafeScheduleBuffer(player, buffer, 0, &nsError)
+        if scheduled { return }
+
+        stateLock.lock()
+        counters.scheduleExceptions += 1
+        pendingRetry = (sound, isPreview)
+        counters.scheduleRetries += 1
+        stateLock.unlock()
+        publish()
+
+        if allowRetry {
+            // 重建图后再调度一次；仍失败则进 .failed 并回调 UI。
+            invalidateAndRebuild(reason: .engineStartFailed)
+        } else {
+            stateLock.lock()
+            engineState = .failed
+            pendingRetry = nil
+            stateLock.unlock()
+            setStatus(.degraded(reason: .scheduleFailed))
+            publish()
+        }
     }
 
-    private func flushPendingPreview() {
+    private func stashWhenNotReadyLocked(_ sound: SoundID, isPreview: Bool) {
+        if isPreview {
+            pendingPreview = sound
+        } else {
+            counters.previewDropped += 1
+        }
+    }
+
+    /// 重建完成后补播：先补失败的调度重试，再补试听请求。
+    private func flushPending() {
         stateLock.lock()
-        let pending = pendingPreview
+        let retry = pendingRetry
+        pendingRetry = nil
+        let preview = pendingPreview
         pendingPreview = nil
         stateLock.unlock()
-        guard let pending else { return }
-        enqueue(pending, isPreview: true, minimumInterval: 0, bypassThrottle: true)
+
+        if let retry {
+            schedule(retry.sound, isPreview: retry.isPreview, allowRetry: false)
+        }
+        if let preview {
+            enqueue(preview, isPreview: true, minimumInterval: 0, bypassThrottle: true)
+        }
     }
 
     // MARK: - 引擎生命周期（全部在 audioQueue）
 
-    private func prepareEngine() {
+    private func prepareAndStart() {
         stateLock.lock()
-        if preparing || engine != nil {
+        if preparing || engine != nil || engineState == .failed {
             stateLock.unlock()
             return
         }
         preparing = true
+        engineState = .preparing
         let volume: Float = currentMuted ? 0 : Float(currentVolume)
         let token = startToken + 1
         startToken = token
@@ -459,9 +615,10 @@ public final class SoundEngine {
             if !player.isPlaying { player.play() }
             stateLock.lock()
             preparing = false
+            engineState = .playing
             stateLock.unlock()
             setStatus(.ready)
-            flushPendingPreview()
+            flushPending()
         } catch {
             stateLock.lock()
             guard token == startToken else {
@@ -470,6 +627,7 @@ public final class SoundEngine {
             }
             counters.startFailures += 1
             preparing = false
+            engineState = attempt >= 3 ? .failed : .stopped
             stateLock.unlock()
             setStatus(.degraded(reason: .engineStartFailed))
             publish()
@@ -493,12 +651,14 @@ public final class SoundEngine {
             self.engine = nil
             self.player = nil
             self.preparing = false
+            self.engineState = .stopped
+            self.pendingRetry = nil
             self.startToken += 1
             self.stateLock.unlock()
 
             oldPlayer?.stop()
             oldEngine?.stop()
-            self.prepareEngine()
+            self.prepareAndStart()
         }
     }
 
@@ -507,31 +667,35 @@ public final class SoundEngine {
         counters.configChanges += 1
         stateLock.unlock()
         publish()
+        // 设备切换常在几百毫秒内连发多次，防抖后统一重建。
+        scheduleRebuild(reason: .configurationChange)
+    }
 
+    private func scheduleRebuild(reason: AudioFailure) {
         configWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.rebuildGraph()
+            self?.invalidateAndRebuild(reason: reason)
         }
         configWorkItem = work
         audioQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
-    /// 蓝牙耳机连接/断开会改默认输出格式；停旧引擎并新建图，避免“已 attach”与采样率错配。
-    private func rebuildGraph() {
+    /// 状态失效 → 停节点/引擎 → 丢弃旧图 → 重建；全程 audioQueue 串行。
+    private func invalidateAndRebuild(reason: AudioFailure) {
         stateLock.lock()
         let oldEngine = engine
         let oldPlayer = player
         engine = nil
         player = nil
         preparing = false
-        let token = startToken + 1
-        startToken = token
+        engineState = .stopped
+        startToken += 1
         stateLock.unlock()
 
         oldPlayer?.stop()
         oldEngine?.stop()
 
-        setStatus(.degraded(reason: .configurationChange))
-        prepareEngine()
+        setStatus(.degraded(reason: reason))
+        prepareAndStart()
     }
 }

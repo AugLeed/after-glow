@@ -1,6 +1,7 @@
 import AppKit
 import AfterglowKit
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settings = AppSettings()
     private lazy var coordinator = AfterglowCoordinator(settings: settings)
@@ -10,9 +11,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         menuBar.install()
 
-        if !AfterglowCoordinator.isAccessibilityGranted {
-            AfterglowCoordinator.requestAccessibilityPermission()
-        }
+        // 不在启动时调用 AXIsProcessTrustedWithOptions：会弹窗，且 ad-hoc 重签后
+        // 旧 TCC 条目失效时会静默失败。统一由设置页 / 菜单栏的显式入口引导。
         coordinator.start()
     }
 
@@ -23,6 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+MainActor.assumeIsolated {
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}

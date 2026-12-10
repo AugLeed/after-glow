@@ -1,4 +1,7 @@
+import AVFoundation
 import XCTest
+
+import AfterglowAudioBridge
 @testable import AfterglowKit
 
 final class AfterglowKitTests: XCTestCase {
@@ -237,6 +240,63 @@ final class AfterglowKitTests: XCTestCase {
         XCTAssertTrue(AudioDedupe.shouldPlay(
             lastPlayed: [.dewdrop: now - 0.01], now: now, sound: .chime, minimumInterval: 0.07
         ))
+    }
+
+    // MARK: - v0.1.2 真机修复新增纯函数
+
+    func testSchedulingGateRequiresPlayingStateAndBothRuntimeFlags() {
+        // 真机崩溃现场：engine.isRunning == true 但 player.isPlaying == false。
+        XCTAssertFalse(AudioSchedulingGate.canSchedule(
+            state: .playing, engineRunning: true, nodePlaying: false
+        ))
+        XCTAssertFalse(AudioSchedulingGate.canSchedule(
+            state: .preparing, engineRunning: true, nodePlaying: true
+        ))
+        XCTAssertFalse(AudioSchedulingGate.canSchedule(
+            state: .failed, engineRunning: true, nodePlaying: true
+        ))
+        XCTAssertTrue(AudioSchedulingGate.canSchedule(
+            state: .playing, engineRunning: true, nodePlaying: true
+        ))
+    }
+
+    func testPreviewDebounceSuppressesRapidRepeats() {
+        let now: TimeInterval = 100
+        XCTAssertTrue(AudioPreviewDebounce.shouldAccept(
+            lastAcceptedAt: nil, now: now, interval: 0.2
+        ))
+        XCTAssertFalse(AudioPreviewDebounce.shouldAccept(
+            lastAcceptedAt: now - 0.05, now: now, interval: 0.2
+        ))
+        XCTAssertTrue(AudioPreviewDebounce.shouldAccept(
+            lastAcceptedAt: now - 0.25, now: now, interval: 0.2
+        ))
+    }
+
+    /// 直接验证桥接：未 play 的节点调度会抛 ObjC NSException，Swift do/catch 抓不住，
+    /// 必须经 @try/@catch 转成 NSError 返回 NO，绝不让异常冒泡崩进程。
+    func testObjCBridgeCatchesScheduleBufferException() {
+        let node = AVAudioPlayerNode()
+        let buffer = SoundSynthesis.renderBuffer(for: .dewdrop)
+        // 连续 100 次异常调度都不允许冒泡（对应真机 100 次连点试听不崩）。
+        for _ in 0..<100 {
+            var error: NSError?
+            let scheduled = AGSafeScheduleBuffer(node, buffer, 0, &error)
+            XCTAssertFalse(scheduled, "未 play 的节点调度应被桥接捕获为失败")
+            XCTAssertEqual(error?.domain, "AfterglowAudio")
+            XCTAssertNotNil(error?.localizedDescription)
+        }
+    }
+
+    func testPermissionDisplayDerivesFromPublishedState() {
+        XCTAssertFalse(PermissionDisplay.accessibilityGranted(for: .needsAccessibility))
+        XCTAssertTrue(PermissionDisplay.accessibilityGranted(for: .needsInputMonitoring))
+        XCTAssertTrue(PermissionDisplay.accessibilityGranted(for: .ready))
+        XCTAssertFalse(PermissionDisplay.inputMonitoringGranted(for: .needsInputMonitoring))
+        XCTAssertTrue(PermissionDisplay.inputMonitoringGranted(for: .ready))
+        XCTAssertTrue(PermissionDisplay.needsRestart(for: .waitingForRestart))
+        XCTAssertTrue(PermissionDisplay.needsRestart(for: .denied))
+        XCTAssertFalse(PermissionDisplay.needsRestart(for: .ready))
     }
 }
 

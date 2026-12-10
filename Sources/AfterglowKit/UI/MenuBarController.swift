@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 /// 菜单栏常驻入口。应用本身是 accessory（无 Dock 图标、不抢焦点）。
+@MainActor
 public final class MenuBarController: NSObject {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let settings: AppSettings
