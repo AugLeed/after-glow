@@ -25,6 +25,52 @@ public enum CaretFailureReason: String, Codable, CaseIterable, Equatable, Sendab
     case staleFocus
 }
 
+/// v0.7 浏览器族：bundle id 只用于分类，不作为诊断载荷（红线：不读文字，也不外发 bundle id）。
+public enum BrowserFamily: String, Codable, CaseIterable, Equatable, Sendable {
+    case none
+    case chromium
+    case webkit
+    case gecko
+}
+
+public enum BrowserSupport {
+    /// 大小写不敏感 contains 匹配；微信/未知返回 none。
+    public static func family(bundleIdentifier: String?) -> BrowserFamily {
+        guard let id = bundleIdentifier?.lowercased() else { return .none }
+        if ["chrome", "chromium", "edge", "brave", "electron", "hifox"]
+            .contains(where: { id.contains($0) }) { return .chromium }
+        if id.contains("safari") { return .webkit }
+        if id.contains("firefox") { return .gecko }
+        return .none
+    }
+}
+
+/// v0.7 网页光标精度档：写入诊断计数，真机一读便知哪档生效（诚实标注，不假装支持）。
+public enum CaretPrecisionTier: String, Codable, CaseIterable, Equatable, Sendable {
+    case precise
+    case anchor
+    case mouse
+    case none
+
+    /// 由实际命中的来源归档：选区几何为 precise，输入框 frame 为 anchor，鼠标兜底为 mouse。
+    public static func tier(for source: CaretSource) -> CaretPrecisionTier {
+        switch source {
+        case .directCaret, .marker, .textRect: return .precise
+        case .frame: return .anchor
+        case .mouse: return .mouse
+        case .none: return .none
+        }
+    }
+}
+
+/// 坐标系门控：Chromium/Electron 的 AXBounds 返回窗口局部坐标需翻到全局；
+/// Safari(WebKit) 原生树已是全局坐标，不得再翻。
+public enum CaretCoordinateGate {
+    public static func needsWindowLocalConversion(isElectron: Bool, family: BrowserFamily) -> Bool {
+        isElectron || family == .chromium
+    }
+}
+
 public struct CaretInfo {
     /// 全局 AX 坐标系（左上原点）下的矩形，nil 表示拿不到可用几何。
     public let rect: CGRect?
@@ -68,10 +114,23 @@ public struct CaretDiagnostics: Equatable {
     /// 延迟重读后 AX 树出现 AXWebArea 或可编辑节点的次数（含 HIFox 二次唤醒）。
     public var electronTreePopulated: Int = 0
 
+    // v0.7 浏览器专项（只含枚举与计数，无 bundle id / 坐标 / 文本）。
+    public var browserFamily: BrowserFamily = .none
+    public var browserTreeWakeAttempts: Int = 0
+    public var browserTreePopulated: Int = 0
+    public var browserWebAreaSeen: Int = 0
+    public var precisionByFamily: [BrowserFamily: [CaretPrecisionTier: Int]] = [:]
+
     public init() {}
 
     public mutating func reset() {
         self = CaretDiagnostics()
+    }
+
+    /// 每次 resolve 的返回点恰好调用一次；staleFocus 丢弃帧记 none。
+    public mutating func recordPrecision(family: BrowserFamily, source: CaretSource) {
+        let tier = CaretPrecisionTier.tier(for: source)
+        precisionByFamily[family, default: [:]][tier, default: 0] += 1
     }
 }
 
@@ -105,6 +164,7 @@ public struct CaretRequestContext {
     public let bundleIdentifier: String?
     public let appURL: URL?
     public let isElectron: Bool
+    public let browserFamily: BrowserFamily
 
     public init(
         pid: pid_t?,
@@ -113,7 +173,8 @@ public struct CaretRequestContext {
         fallbackScreen: CGRect,
         bundleIdentifier: String?,
         appURL: URL?,
-        isElectron: Bool
+        isElectron: Bool,
+        browserFamily: BrowserFamily = .none
     ) {
         self.pid = pid
         self.mouse = mouse
@@ -122,6 +183,7 @@ public struct CaretRequestContext {
         self.bundleIdentifier = bundleIdentifier
         self.appURL = appURL
         self.isElectron = isElectron
+        self.browserFamily = browserFamily
     }
 }
 
@@ -424,7 +486,9 @@ private final class CaretProbe: CaretProviding {
             note(.zeroSize)
             return nil
         }
-        guard context.isElectron else { return rect }
+        guard CaretCoordinateGate.needsWindowLocalConversion(
+            isElectron: context.isElectron, family: context.browserFamily
+        ) else { return rect }
         guard let window = AGax.hostWindowFrame(from: element) else {
             note(.noWindow)
             return rect
@@ -543,7 +607,8 @@ public final class CaretLocator {
             isElectron: ElectronSupport.isElectron(
                 bundleIdentifier: frontmost?.bundleIdentifier,
                 appURL: frontmost?.bundleURL
-            )
+            ),
+            browserFamily: BrowserSupport.family(bundleIdentifier: frontmost?.bundleIdentifier)
         )
 
         axQueue.async { [weak self] in
@@ -554,6 +619,7 @@ public final class CaretLocator {
                 // 回主线程复核前台 app：已经切走则丢弃本帧过期坐标。
                 if NSWorkspace.shared.frontmostApplication?.processIdentifier != context.pid {
                     self.record(.staleFocus)
+                    self.recordPrecision(.none, family: context.browserFamily)
                     info = CaretInfo(
                         rect: nil,
                         bundleIdentifier: info.bundleIdentifier,
@@ -574,6 +640,7 @@ public final class CaretLocator {
         var snapshot = diagnostics
         let start = Date.timeIntervalSinceReferenceDate
         snapshot.markerSymbolsAvailable = AGax.markerSymbolsAvailable
+        snapshot.browserFamily = context.browserFamily
 
         guard let pid = context.pid, pid > 0 else {
             snapshot.focusRoutes[.mouseOnly, default: 0] += 1
@@ -582,6 +649,7 @@ public final class CaretLocator {
             let info = mouseFallback(context: context, secure: false)
             snapshot.successes[.mouse, default: 0] += 1
             snapshot.lastUsed = .mouse
+            snapshot.recordPrecision(family: context.browserFamily, source: .mouse)
             diagnostics = snapshot
             publish(snapshot)
             return info
@@ -589,7 +657,13 @@ public final class CaretLocator {
 
         let app = AXUIElementCreateApplication(pid)
         AGax.setTimeout(app)
-        if context.isElectron { activateElectron(app, pid: pid, snapshot: &snapshot) }
+        // Electron 框架检测命中但 bundle id 未分类时按 chromium 唤醒（保持旧语义）。
+        let wakeFamily: BrowserFamily = context.browserFamily != .none
+            ? context.browserFamily : (context.isElectron ? .chromium : .none)
+        if wakeFamily != .none {
+            snapshot.browserTreeWakeAttempts += 1
+            activateAXTree(app, pid: pid, family: wakeFamily, snapshot: &snapshot)
+        }
         AGax.setTimeout(app)
 
         // 六层之前先拿可编辑元素：R1 appFocus → R2 nearFocus → R5 hitTest。
@@ -608,6 +682,7 @@ public final class CaretLocator {
             let info = mouseFallback(context: context, secure: false)
             snapshot.successes[.mouse, default: 0] += 1
             snapshot.lastUsed = .mouse
+            snapshot.recordPrecision(family: context.browserFamily, source: .mouse)
             diagnostics = snapshot
             publish(snapshot)
             return info
@@ -675,30 +750,45 @@ public final class CaretLocator {
         if Date.timeIntervalSinceReferenceDate - start >= Self.roundBudget {
             snapshot.failures[.timeout, default: 0] += 1
         }
+        snapshot.recordPrecision(family: context.browserFamily, source: info.source)
         diagnostics = snapshot
         publish(snapshot)
         return info
     }
 
-    /// Electron 每个 pid 首次命中激活一次；读回值不可靠，以 AX 树出现可编辑节点为准。
-    /// HIFox：设 AXManualAccessibility 树仍空时，追加 AXEnhancedUserInterface + 有界延迟重读。
-    private func activateElectron(_ app: AXUIElement, pid: pid_t, snapshot: inout CaretDiagnostics) {
+    /// 浏览器专项 AX 树唤醒（v0.7）：每个 pid 首次命中一次，读回值不可靠，
+    /// 以 AX 树出现可编辑节点为准。Chromium 系（含 Electron）设公开属性并 0/80/160ms
+    /// 重读；WebKit/Gecko 原生树只做 0ms 一次检测。旧 electron* 计数双写保持兼容。
+    private func activateAXTree(
+        _ app: AXUIElement,
+        pid: pid_t,
+        family: BrowserFamily,
+        snapshot: inout CaretDiagnostics
+    ) {
         let inserted = stateLock.lockWithResult { activatedPIDs.insert(pid).inserted }
         guard inserted else { return }
         snapshot.electronActivations += 1
-        // Electron 官方公开属性，非 Apple 私有头；失败静默降级。
-        _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
 
-        // 0/80/160ms 三次重读（累计 ≤160ms，落在 roundBudget 内）；任一时刻树起来即算激活。
-        let checkpoints: [TimeInterval] = [0, 0.08, 0.16]
+        if family == .chromium {
+            // Electron 官方公开属性，非 Apple 私有头；失败静默降级。
+            _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+
+        // Chromium 0/80/160ms 三次重读（累计 ≤160ms，落在 roundBudget 内）；
+        // WebKit/Gecko 只做 0ms 一次检测，不引入等待。
+        let checkpoints: [TimeInterval] = family == .chromium ? [0, 0.08, 0.16] : [0]
         for (index, at) in checkpoints.enumerated() {
             if index > 0 {
                 Thread.sleep(forTimeInterval: at - checkpoints[index - 1])
             }
             if AGax.hasWebAreaOrEditable(in: app) {
                 snapshot.electronTreePopulated += 1
-                if AGax.hasWebArea(in: app) { snapshot.electronWebAreaSeen += 1 }
+                snapshot.browserTreePopulated += 1
+                if AGax.hasWebArea(in: app) {
+                    snapshot.electronWebAreaSeen += 1
+                    snapshot.browserWebAreaSeen += 1
+                }
                 return
             }
         }
@@ -726,6 +816,13 @@ public final class CaretLocator {
     private func record(_ reason: CaretFailureReason) {
         stateLock.lock()
         cachedDiagnostics.failures[reason, default: 0] += 1
+        stateLock.unlock()
+    }
+
+    /// staleFocus 丢弃帧的精度归档（主线程，与 resolve 共享锁）。
+    private func recordPrecision(_ source: CaretSource, family: BrowserFamily) {
+        stateLock.lock()
+        cachedDiagnostics.recordPrecision(family: family, source: source)
         stateLock.unlock()
     }
 

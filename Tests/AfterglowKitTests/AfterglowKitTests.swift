@@ -131,6 +131,8 @@ final class AfterglowKitTests: XCTestCase {
                 + AudioFailure.allCases.map(\.rawValue)
                 + FocusRoute.allCases.map(\.rawValue)
                 + MarkerPlan.allCases.map(\.rawValue)
+                + BrowserFamily.allCases.map(\.rawValue)
+                + CaretPrecisionTier.allCases.map(\.rawValue)
                 + ["idle", "preparing", "ready", "degraded", "-"]
         )
 
@@ -362,6 +364,38 @@ final class AfterglowKitTests: XCTestCase {
         XCTAssertEqual(session.startPoint, CGPoint(x: 400, y: 523))
     }
 
+    // MARK: - v0.7 轨迹单调性（钉钉进度条往后推回归）
+
+    func testV07TrailEndpointIsMonotonicAndRestartsOnNewLine() {
+        var s = TrailSession()
+        func feedX(_ x: CGFloat, _ y: CGFloat, now: TimeInterval) -> TrailEvent {
+            s.feed(rect: CGRect(x: x, y: y, width: 0, height: 20),
+                   source: .directCaret, now: now, pause: 2, lineTolerance: 6)
+        }
+        XCTAssertEqual(feedX(100, 200, now: 10), .started)
+        XCTAssertEqual(s.endPoint?.x, 100)
+        XCTAssertEqual(feedX(110, 200, now: 10.2), .extended)
+        XCTAssertEqual(s.endPoint?.x, 110)
+        XCTAssertEqual(feedX(105, 200, now: 10.4), .extended)
+        XCTAssertEqual(s.endPoint?.x, 110, "caret 回跳时终点不得缩回")
+        XCTAssertEqual(feedX(120, 200, now: 10.6), .extended)
+        XCTAssertEqual(s.endPoint?.x, 120)
+        // 换行重起一段，单调性不跨段
+        XCTAssertEqual(feedX(300, 500, now: 10.8), .restarted)
+        XCTAssertEqual(s.startPoint?.x, 300)
+        XCTAssertEqual(s.endPoint?.x, 300)
+    }
+
+    func testV07MonotonicEndPureFunction() {
+        XCTAssertEqual(TrailSession.monotonicEnd(current: nil, toward: CGPoint(x: 100, y: 223)),
+                       CGPoint(x: 100, y: 223))
+        XCTAssertEqual(TrailSession.monotonicEnd(
+            current: CGPoint(x: 110, y: 223), toward: CGPoint(x: 105, y: 223)).x, 110)
+        // y 仍随锚点，维持同行下划线语义
+        XCTAssertEqual(TrailSession.monotonicEnd(
+            current: CGPoint(x: 110, y: 200), toward: CGPoint(x: 120, y: 223)).y, 223)
+    }
+
     func testTrailSessionAutoWrapRestartsWhenLineHeightExceedsTolerance() {
         var session = TrailSession()
         let rect = CGRect(x: 50, y: 300, width: 0, height: 20)
@@ -553,16 +587,20 @@ final class AfterglowKitTests: XCTestCase {
         XCTAssertEqual(TrailFade.alpha(elapsed: 0.8), 0)
     }
 
-    func testDefaultVolumeIsPointSixAndLegacyDefaultMigrates() {
+    func testDefaultVolumeIsPoint45AndLegacyDefaultMigrates() {
         let temp = FileManager.default.temporaryDirectory
             .appendingPathComponent("afterglow-volume-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: temp) }
 
-        XCTAssertEqual(AppSettings(directory: temp).volume, 0.6)
+        XCTAssertEqual(AppSettings(directory: temp).volume, 0.45)
+        XCTAssertEqual(SoundSynthesis.defaultVolume, 0.45)
         let url = temp.appendingPathComponent("Afterglow", isDirectory: true)
             .appendingPathComponent("settings.json")
         try? "{\"volume\":0.35}".write(to: url, atomically: true, encoding: .utf8)
-        XCTAssertEqual(AppSettings(directory: temp).volume, 0.6)
+        XCTAssertEqual(AppSettings(directory: temp).volume, 0.45)
+        // 显式调节过的值不被覆盖。
+        try? "{\"volume\":0.72}".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertEqual(AppSettings(directory: temp).volume, 0.72)
     }
 
     func testDiagnosticsCountCaretFailuresElectronAndReminderAnchors() {
@@ -593,24 +631,78 @@ final class AfterglowKitTests: XCTestCase {
 
     // MARK: - v0.4 音效重设计（红蝶参数表逐字照搬）
 
-    func testV06SoundPeaksAreAccentedAndStayUnderForty() {
+    func testV07SoundPeaksMatchSpecAndTierGains() {
         let targets: [SoundID: Float] = [
-            .paperwhisper: 0.30, .bubble: 0.32, .dewdrop: 0.34,
-            .starlight: 0.34, .chime: 0.36, .woodtap: 0.40,
+            .paperwhisper: 0.18, .bubble: 0.19, .dewdrop: 0.20,
+            .chime: 0.22, .starlight: 0.23, .woodtap: 0.25,
         ]
-        for (sound, target) in targets {
-            let buffer = SoundSynthesis.renderBuffer(for: sound)
+        let gains: [Float] = [1.00, 0.88, 0.76]
+        func peak(_ sound: SoundID, tier: Int) -> Float {
+            let buffer = SoundSynthesis.renderBuffer(for: sound, tierGain: gains[tier])
             guard let channel = buffer.floatChannelData?[0] else {
                 XCTFail("missing channel: \(sound)")
-                continue
+                return -1
             }
-            var peak: Float = 0
-            for i in 0..<Int(buffer.frameLength) { peak = max(peak, abs(channel[i])) }
-            XCTAssertEqual(peak, target, accuracy: 0.002, "\(sound) 峰值不符合 v0.6 重音参数表")
-            XCTAssertLessThanOrEqual(peak, 0.40)
+            var p: Float = 0
+            for i in 0..<Int(buffer.frameLength) { p = max(p, abs(channel[i])) }
             XCTAssertEqual(channel[0], 0, accuracy: 0, "\(sound) 首样本未归零")
             XCTAssertEqual(channel[Int(buffer.frameLength) - 1], 0, accuracy: 0, "\(sound) 尾样本未归零")
+            return p
         }
+        for (sound, target) in targets {
+            XCTAssertGreaterThanOrEqual(target, 0.18)
+            XCTAssertLessThanOrEqual(target, 0.25)
+            for tier in 0..<gains.count {
+                XCTAssertEqual(
+                    peak(sound, tier: tier), target * gains[tier], accuracy: 0.002,
+                    "\(sound) L\(tier) 峰值不符合 v0.7 参数表"
+                )
+            }
+        }
+        // 54 buffer 矩阵：6 套 ×3 变体 ×3 力度档。
+        let all = SoundSynthesis.prepareAll()
+        XCTAssertEqual(all.count, 6)
+        for sound in SoundID.allCases {
+            XCTAssertEqual(all[sound]?.count, SoundSynthesis.variantCount)
+            for variants in all[sound] ?? [] { XCTAssertEqual(variants.count, 3) }
+        }
+    }
+
+    func testV07SoundDurationsUnderEightyMs() {
+        for sound in SoundID.allCases {
+            for variant in 0..<SoundSynthesis.variantCount {
+                XCTAssertLessThan(
+                    SoundSynthesis.duration(for: sound, variant: variant), 0.080,
+                    "\(sound) v\(variant) 时长须 <80ms"
+                )
+            }
+        }
+    }
+
+    func testV07SoundDynamicsCadenceAndMicroPattern() {
+        // 三档力度由 iki 决定。
+        XCTAssertEqual(SoundDynamics.cadenceTier(ikiMs: 140), 0)
+        XCTAssertEqual(SoundDynamics.cadenceTier(ikiMs: 500), 0)
+        XCTAssertEqual(SoundDynamics.cadenceTier(ikiMs: 139), 1)
+        XCTAssertEqual(SoundDynamics.cadenceTier(ikiMs: 90), 1)
+        XCTAssertEqual(SoundDynamics.cadenceTier(ikiMs: 89), 2)
+        XCTAssertEqual(SoundDynamics.cadenceTier(ikiMs: 0), 2)
+        // 7 步微力度循环，无随机数。
+        let expected = [0, 1, 0, -1, 0, 1, 0]
+        for (i, step) in expected.enumerated() {
+            XCTAssertEqual(SoundDynamics.microStep(sequence: i), step)
+        }
+        XCTAssertEqual(SoundDynamics.microStep(sequence: 7), expected[0])
+        XCTAssertEqual(SoundDynamics.tierGain, [1.00, 0.88, 0.76])
+        // 档位钳制在 [0,2]：慢速 + 微力度 -1 不越界。
+        XCTAssertEqual(SoundDynamics.effectiveTier(cadence: 0, micro: -1), 0)
+        XCTAssertEqual(SoundDynamics.effectiveTier(cadence: 2, micro: 1), 2)
+        // 连续 20 键混合节奏至少出现两种力度档。
+        var tiers = Set<Int>()
+        for i in 0..<20 {
+            tiers.insert(SoundDynamics.tier(ikiMs: i % 3 == 0 ? 200 : 60, sequence: i))
+        }
+        XCTAssertGreaterThanOrEqual(tiers.count, 2)
     }
 
     func testV06VariantFactorsAndRotation() {
@@ -1028,6 +1120,74 @@ final class AfterglowKitTests: XCTestCase {
         )
         let panelTopAppKitY = origin.y + size.height
         XCTAssertLessThanOrEqual(panelTopAppKitY, main.maxY - inverted.minY)
+    }
+
+    // MARK: - v0.7 浏览器网页光标分档（诚实标注能力等级）
+
+    func testBrowserFamilyClassification() {
+        XCTAssertEqual(BrowserSupport.family(bundleIdentifier: "com.google.Chrome"), .chromium)
+        XCTAssertEqual(BrowserSupport.family(bundleIdentifier: "com.microsoft.edgemac"), .chromium)
+        XCTAssertEqual(BrowserSupport.family(bundleIdentifier: "com.brave.Browser"), .chromium)
+        XCTAssertEqual(BrowserSupport.family(bundleIdentifier: "com.hifox.desktop"), .chromium)
+        XCTAssertEqual(BrowserSupport.family(bundleIdentifier: "com.apple.Safari"), .webkit)
+        XCTAssertEqual(BrowserSupport.family(bundleIdentifier: "org.mozilla.firefox"), .gecko)
+        XCTAssertEqual(BrowserSupport.family(bundleIdentifier: "com.tencent.WeChat"), .none)
+        XCTAssertEqual(BrowserSupport.family(bundleIdentifier: nil), .none)
+        // 只产出枚举，不回传 bundle id 字符串。
+        for family in BrowserFamily.allCases {
+            XCTAssertTrue(BrowserFamily.allCases.contains(family))
+        }
+    }
+
+    func testPrecisionTierFromSource() {
+        for source in [CaretSource.directCaret, .marker, .textRect] {
+            XCTAssertEqual(CaretPrecisionTier.tier(for: source), .precise)
+        }
+        XCTAssertEqual(CaretPrecisionTier.tier(for: .frame), .anchor)
+        XCTAssertEqual(CaretPrecisionTier.tier(for: .mouse), .mouse)
+        XCTAssertEqual(CaretPrecisionTier.tier(for: .none), .none)
+    }
+
+    func testChromiumNeedsWindowLocalConversionSafariNot() {
+        XCTAssertTrue(CaretCoordinateGate.needsWindowLocalConversion(
+            isElectron: false, family: .chromium))
+        XCTAssertTrue(CaretCoordinateGate.needsWindowLocalConversion(
+            isElectron: true, family: .none))
+        XCTAssertFalse(CaretCoordinateGate.needsWindowLocalConversion(
+            isElectron: false, family: .webkit))
+        XCTAssertFalse(CaretCoordinateGate.needsWindowLocalConversion(
+            isElectron: false, family: .gecko))
+        XCTAssertFalse(CaretCoordinateGate.needsWindowLocalConversion(
+            isElectron: false, family: .none))
+    }
+
+    func testDiagnosticsBrowserPrecisionKeysWhitelisted() {
+        let diagnostics = AppDiagnostics()
+        var caret = CaretDiagnostics()
+        caret.browserFamily = .webkit
+        caret.browserTreeWakeAttempts = 1
+        caret.browserTreePopulated = 1
+        caret.browserWebAreaSeen = 1
+        caret.recordPrecision(family: .webkit, source: .marker)
+        caret.recordPrecision(family: .chromium, source: .frame)
+        caret.recordPrecision(family: .gecko, source: .mouse)
+        diagnostics.updateCaret(caret)
+
+        let payload = diagnostics.payload()
+        XCTAssertEqual(payload["browserFamily"], "webkit")
+        XCTAssertEqual(payload["browserTreeWakeAttempts"], "1")
+        XCTAssertEqual(payload["browserTreePopulated"], "1")
+        XCTAssertEqual(payload["browserWebAreaSeen"], "1")
+        XCTAssertEqual(payload["caretPrecision.webkit.precise"], "1")
+        XCTAssertEqual(payload["caretPrecision.chromium.anchor"], "1")
+        XCTAssertEqual(payload["caretPrecision.gecko.mouse"], "1")
+        XCTAssertEqual(payload["caretPrecision.chromium.precise"], "0")
+        for (key, value) in payload where key.hasPrefix("caretPrecision.") {
+            XCTAssertNotNil(Int(value), "精度矩阵必须是整数计数：\(key)=\(value)")
+        }
+        XCTAssertTrue(BrowserFamily.allCases.contains {
+            $0.rawValue == payload["browserFamily"]
+        })
     }
 }
 

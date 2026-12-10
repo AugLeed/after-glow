@@ -22,6 +22,13 @@ public struct TrailSession {
 
     public init() {}
 
+    /// v0.7：一段连续输入内终点沿输入方向（LTR，x 增大）单调推进。
+    /// caret 回跳时保持上次最大 x，不缩回；y 仍随锚点，维持同行下划线语义。
+    public static func monotonicEnd(current: CGPoint?, toward anchor: CGPoint) -> CGPoint {
+        guard let current else { return anchor }
+        return CGPoint(x: max(current.x, anchor.x), y: anchor.y)
+    }
+
     /// 一次有效敲击喂入会话。
     ///
     /// - 首键或距上次键入 ≥ pause：以当前锚点重新起点（`.started`）。
@@ -50,7 +57,7 @@ public struct TrailSession {
         }
 
         if event == .extended {
-            endPoint = anchor
+            endPoint = Self.monotonicEnd(current: endPoint, toward: anchor)   // v0.7
         } else {
             startPoint = anchor
             endPoint = anchor

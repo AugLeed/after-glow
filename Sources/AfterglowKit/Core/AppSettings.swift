@@ -7,7 +7,7 @@ private struct SettingsSnapshot: Codable {
     var isEnabled: Bool = true
     var selectedTheme: ThemeID = .floral
     var selectedSound: SoundID = .dewdrop
-    var volume: Double = 0.6
+    var volume: Double = 0.45
     var isMuted: Bool = false
     var idleSleepSeconds: Double = 3.0
     var barLength: Double = 96
@@ -31,7 +31,7 @@ private struct SettingsSnapshot: Codable {
         isEnabled: Bool = true,
         selectedTheme: ThemeID = .floral,
         selectedSound: SoundID = .dewdrop,
-        volume: Double = 0.6,
+        volume: Double = 0.45,
         isMuted: Bool = false,
         idleSleepSeconds: Double = 3.0,
         barLength: Double = 96,
@@ -65,7 +65,7 @@ private struct SettingsSnapshot: Codable {
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         selectedTheme = try c.decodeIfPresent(ThemeID.self, forKey: .selectedTheme) ?? .floral
         selectedSound = try c.decodeIfPresent(SoundID.self, forKey: .selectedSound) ?? .dewdrop
-        volume = try c.decodeIfPresent(Double.self, forKey: .volume) ?? 0.6
+        volume = try c.decodeIfPresent(Double.self, forKey: .volume) ?? 0.45
         isMuted = try c.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
         idleSleepSeconds = try c.decodeIfPresent(Double.self, forKey: .idleSleepSeconds) ?? 3.0
         barLength = try c.decodeIfPresent(Double.self, forKey: .barLength) ?? 96
@@ -150,9 +150,9 @@ public final class AppSettings: ObservableObject {
         let snapshot: SettingsSnapshot
         if let data = try? Data(contentsOf: fileURL),
            var decoded = try? JSONDecoder().decode(SettingsSnapshot.self, from: data) {
-            // v0.3 默认音量 0.35 → 0.6：仅迁移仍是旧默认值的用户，不覆盖显式调节。
+            // v0.3 默认音量 0.35 → v0.7 默认 0.45：仅迁移仍是旧默认值的用户，不覆盖显式调节。
             if decoded.volume == 0.35 {
-                decoded.volume = 0.6
+                decoded.volume = 0.45
                 migratedLegacyVolume = true
             }
             // v0.4 schema 2：旧默认 2.6s（±0.01）视为未设置 → 5.0；用户真改过的值保留。

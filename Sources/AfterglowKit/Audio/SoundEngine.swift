@@ -60,14 +60,46 @@ private enum SeededNoise {
     }
 }
 
-/// v0.6 重音合成器：低中频主体 + 2–6ms 起音瞬态 + 平坦/下沉基频 + 快衰减。
-/// 参数逐字照搬红蝶 v0.6 音效规格（LCO-23 会话，含 variant 轮转勘误）。
+/// v0.7 击键力度（纯函数，无随机数、零分配）：
+/// 由击键间隔 iki 分三档，再叠固定 7 步微力度循环，消除同档内"每键一样重"。
+public enum SoundDynamics {
+    public static let tierGain: [Float] = [1.00, 0.88, 0.76]   // L0 / L1 / L2
+    public static let microPattern = [0, 1, 0, -1, 0, 1, 0]
+    public static let l0MinimumIkiMs: Int64 = 140
+    public static let l1MinimumIkiMs: Int64 = 90
+
+    /// iki ≥140ms → L0；90–139ms → L1；<90ms → L2（连打时手指自然变轻）。
+    public static func cadenceTier(ikiMs: Int64) -> Int {
+        if ikiMs >= l0MinimumIkiMs { return 0 }
+        if ikiMs >= l1MinimumIkiMs { return 1 }
+        return 2
+    }
+
+    public static func microStep(sequence: Int) -> Int {
+        let count = microPattern.count
+        return microPattern[((sequence % count) + count) % count]
+    }
+
+    public static func effectiveTier(cadence: Int, micro: Int) -> Int {
+        max(0, min(tierGain.count - 1, cadence + micro))
+    }
+
+    public static func tier(ikiMs: Int64, sequence: Int) -> Int {
+        effectiveTier(cadence: cadenceTier(ikiMs: ikiMs), micro: microStep(sequence: sequence))
+    }
+}
+
+/// v0.7 仿真键盘合成器：低中频主体 + 柔化起音瞬态 + 平坦/下沉基频 + 短衰减。
+/// 参数逐字照搬红蝶 v0.7 音效规格（LCO-29 会话）：峰值 0.18–0.25、默认音量 0.45、
+/// τ 6–14ms、T<80ms、A 3–4.5ms、click 增益 0.03–0.06，合成模型沿用 v0.6。
 public enum SoundSynthesis {
     public static let sampleRate: Int = 48_000
     public static let renderFormat = AVAudioFormat(
         standardFormatWithSampleRate: Double(sampleRate), channels: 1
     )!
     public static let variantCount = 3
+    /// 默认音量固定 0.45（v0.6 的 0.6 → 0.45）。
+    public static let defaultVolume: Float = 0.45
 
     private static let twoPi = 2.0 * Double.pi
 
@@ -128,66 +160,67 @@ public enum SoundSynthesis {
         let peak: Double
     }
 
-    /// 六张定稿重音参数表（f0 / 分音 / 滑音 / click / A-τ-L / T / 峰值）。
+    /// 六张 v0.7 定稿仿真键盘参数表（f0 / 分音 / 滑音 / click / A-τ-L / T / 峰值）。
+    /// 逐字照搬红蝶 LCO-29 会话参数表。
     private static func spec(for sound: SoundID) -> Spec {
         switch sound {
         case .dewdrop:
             return Spec(
                 f0: 420,
-                partials: [Partial(1, 1.0), Partial(2, 0.35), Partial(3, 0.12)],
-                glide: 0.025, glideWindow: 0.030,
-                click: Click(length: 0.003, gain: 0.18, center: 1200, q: 1.2),
-                attack: 0.002, tau: 0.014, tail: 0.010,
-                duration: 0.070, peak: 0.34
+                partials: [Partial(1, 1.00), Partial(2, 0.30), Partial(3, 0.09)],
+                glide: 0.02, glideWindow: 0.028,
+                click: Click(length: 0.0015, gain: 0.05, center: 1200, q: 1.2),
+                attack: 0.004, tau: 0.009, tail: 0.008,
+                duration: 0.056, peak: 0.20
             )
         case .paperwhisper:
             return Spec(
                 f0: 300,
-                partials: [Partial(1, 0.6), Partial(1.5, 0.25), Partial(2.5, 0.10)],
+                partials: [Partial(1, 0.60), Partial(1.5, 0.22), Partial(2.5, 0.08)],
                 glide: 0, glideWindow: 0,
-                click: Click(length: 0.006, gain: 0.28, center: 2400, q: 0.8),
-                attack: 0.0015, tau: 0.011, tail: 0.009,
-                duration: 0.062, peak: 0.30
+                click: Click(length: 0.002, gain: 0.04, center: 2400, q: 0.8),
+                attack: 0.0035, tau: 0.007, tail: 0.007,
+                duration: 0.048, peak: 0.18
             )
         case .woodtap:
             return Spec(
                 f0: 196,
-                partials: [Partial(0.5, 0.15), Partial(1, 1.0), Partial(2, 0.28), Partial(3, 0.10)],
-                glide: 0.015, glideWindow: 0.020,
-                click: Click(length: 0.004, gain: 0.20, center: 800, q: 1.5),
-                attack: 0.002, tau: 0.018, tail: 0.012,
-                duration: 0.088, peak: 0.40
+                partials: [Partial(0.5, 0.12), Partial(1, 1.00), Partial(2, 0.24), Partial(3, 0.08)],
+                glide: 0.01, glideWindow: 0.018,
+                click: Click(length: 0.002, gain: 0.06, center: 800, q: 1.5),
+                attack: 0.004, tau: 0.013, tail: 0.010,
+                duration: 0.068, peak: 0.25
             )
         case .chime:
-            // 392Hz(G4) + 490Hz(B4) 大三度协和，各自 +2×0.12。
+            // 392Hz(G4) + 490Hz(B4) 大三度协和，各自 +2×0.10。
             return Spec(
                 f0: 392,
                 partials: [
-                    Partial(1, 1.0), Partial(2, 0.12),
-                    Partial(1.25, 1.0), Partial(2.5, 0.12),
+                    Partial(1, 1.00), Partial(2, 0.10),
+                    Partial(1.25, 1.00), Partial(2.5, 0.10),
                 ],
-                glide: 0.01, glideWindow: 0.040,
-                click: Click(length: 0.002, gain: 0.08, center: 1800, q: 1.0),
-                attack: 0.003, tau: 0.022, tail: 0.014,
-                duration: 0.110, peak: 0.36
+                glide: 0.008, glideWindow: 0.036,
+                click: Click(length: 0.001, gain: 0.03, center: 1800, q: 1.0),
+                attack: 0.0045, tau: 0.014, tail: 0.012,
+                duration: 0.076, peak: 0.22
             )
         case .bubble:
             return Spec(
                 f0: 340,
-                partials: [Partial(1, 0.8), Partial(2, 0.25)],
-                glide: 0.04, glideWindow: 0.018,
-                click: Click(length: 0.003, gain: 0.22, center: 1600, q: 1.0),
-                attack: 0.0015, tau: 0.012, tail: 0.010,
-                duration: 0.058, peak: 0.32
+                partials: [Partial(1, 0.80), Partial(2, 0.20)],
+                glide: 0.03, glideWindow: 0.016,
+                click: Click(length: 0.0015, gain: 0.05, center: 1600, q: 1.0),
+                attack: 0.003, tau: 0.006, tail: 0.006,
+                duration: 0.044, peak: 0.19
             )
         case .starlight:
             return Spec(
                 f0: 523,
-                partials: [Partial(1, 1.0), Partial(1.25, 0.40), Partial(1.5, 0.25)],
-                glide: 0.02, glideWindow: 0.024,
-                click: Click(length: 0.0025, gain: 0.12, center: 2200, q: 1.0),
-                attack: 0.0025, tau: 0.020, tail: 0.014,
-                duration: 0.100, peak: 0.34
+                partials: [Partial(1, 1.00), Partial(1.25, 0.34), Partial(1.5, 0.18)],
+                glide: 0.015, glideWindow: 0.022,
+                click: Click(length: 0.0015, gain: 0.04, center: 2200, q: 1.0),
+                attack: 0.004, tau: 0.012, tail: 0.011,
+                duration: 0.072, peak: 0.23
             )
         }
     }
@@ -266,16 +299,30 @@ public enum SoundSynthesis {
         return Float(max(-1.0, min(1.0, value)))
     }
 
-    /// 启动时一次性预渲染 6×3=18 个 buffer 常驻；play 路径零 DSP、零分配。
-    public static func prepareAll() -> [SoundID: [AVAudioPCMBuffer]] {
-        var result: [SoundID: [AVAudioPCMBuffer]] = [:]
+    /// 启动时一次性预渲染 6 套 ×3 变体 ×3 力度档 = 54 个 buffer 常驻；
+    /// play 路径零 DSP、零分配、无等待。
+    public static func prepareAll() -> [SoundID: [[AVAudioPCMBuffer]]] {
+        var result: [SoundID: [[AVAudioPCMBuffer]]] = [:]
         for sound in SoundID.allCases {
-            result[sound] = (0..<variantCount).map { renderBuffer(for: sound, variant: $0) }
+            result[sound] = (0..<variantCount).map { variant in
+                (0..<SoundDynamics.tierGain.count).map { tier in
+                    renderBuffer(
+                        for: sound, variant: variant,
+                        tierGain: SoundDynamics.tierGain[tier]
+                    )
+                }
+            }
         }
         return result
     }
 
-    public static func renderBuffer(for sound: SoundID, variant: Int = 0) -> AVAudioPCMBuffer {
+    /// 渲染后处理顺序不可颠倒：去 DC → 归一化到该套基准峰值 → × tierGain → 首尾归零。
+    /// 先归一化再乘力度，保证三档只差响度、音色完全一致；每档峰值 = 基准 peak × tierGain。
+    public static func renderBuffer(
+        for sound: SoundID,
+        variant: Int = 0,
+        tierGain: Float = 1.0
+    ) -> AVAudioPCMBuffer {
         let format = renderFormat
         let frameCount = AVAudioFrameCount(Double(sampleRate) * duration(for: sound, variant: variant))
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount)!
@@ -299,6 +346,9 @@ public enum SoundSynthesis {
         if peak > 0 {
             let scale = target / peak
             for i in 0..<Int(frameCount) { channel[i] *= scale }
+        }
+        if tierGain != 1.0 {
+            for i in 0..<Int(frameCount) { channel[i] *= tierGain }
         }
         channel[0] = 0
         if frameCount > 1 { channel[Int(frameCount) - 1] = 0 }
@@ -389,9 +439,11 @@ public final class SoundEngine {
 
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
-    private var buffers: [SoundID: [AVAudioPCMBuffer]] = [:]
+    private var buffers: [SoundID: [[AVAudioPCMBuffer]]] = [:]
     private var cursor: [SoundID: Int] = [:]
-    private var currentVolume: Double = 0.6
+    private var seq = 0
+    private var lastKeyDownMs: Int64 = 0
+    private var currentVolume: Double = Double(SoundSynthesis.defaultVolume)
     private var currentMuted = false
     private var rebuildWork: DispatchWorkItem?
 
@@ -603,6 +655,7 @@ public final class SoundEngine {
     // MARK: - 播放（主线程直调，零延迟）
 
     /// 敲击音效：一次预渲染 buffer 入队，无去重、无 async、无分配。
+    /// v0.7：按击键间隔选力度档 + 7 步微力度；变体 0→1→2 轮转。
     public func play(_ sound: SoundID) {
         scheduleDirect(sound)
     }
@@ -611,8 +664,18 @@ public final class SoundEngine {
         scheduleDirect(sound)
     }
 
+    private func nowMs() -> Int64 {
+        Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    }
+
     private func scheduleDirect(_ sound: SoundID) {
+        let now = nowMs()
         stateLock.lock()
+        let gap = now - lastKeyDownMs
+        lastKeyDownMs = now
+        let tier = SoundDynamics.tier(ikiMs: gap, sequence: seq)
+        seq &+= 1
+
         guard let player, let engine,
               let variants = buffers[sound],
               AudioSchedulingGate.canSchedule(
@@ -626,9 +689,9 @@ public final class SoundEngine {
             scheduleRebuild()
             return
         }
-        let index = SoundSynthesis.variantIndex(after: cursor[sound])
-        cursor[sound] = index
-        let buffer = variants[index]
+        let variant = SoundSynthesis.variantIndex(after: cursor[sound])
+        cursor[sound] = variant
+        let buffer = variants[variant][tier]
         stateLock.unlock()
 
         // NSException 由 ObjC @try/@catch 转成 NSError，绝不冒泡到 Swift 进程。

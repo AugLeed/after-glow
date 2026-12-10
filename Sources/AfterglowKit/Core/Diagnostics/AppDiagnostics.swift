@@ -83,6 +83,17 @@ public final class AppDiagnostics: ObservableObject {
         result["caretElectronWebAreaSeen"] = String(caret.electronWebAreaSeen)
         result["caretElectronTreePopulated"] = String(caret.electronTreePopulated)
         result["markerSymbolsAvailable"] = caret.markerSymbolsAvailable ? "1" : "0"
+        // v0.7 浏览器专项：只写枚举 rawValue 与计数矩阵，绝不写 bundle id / 坐标 / 文本。
+        result["browserFamily"] = caret.browserFamily.rawValue
+        result["browserTreeWakeAttempts"] = String(caret.browserTreeWakeAttempts)
+        result["browserTreePopulated"] = String(caret.browserTreePopulated)
+        result["browserWebAreaSeen"] = String(caret.browserWebAreaSeen)
+        for family in BrowserFamily.allCases {
+            for tier in CaretPrecisionTier.allCases {
+                result["caretPrecision.\(family.rawValue).\(tier.rawValue)"] =
+                    String(caret.precisionByFamily[family]?[tier] ?? 0)
+            }
+        }
         for route in FocusRoute.allCases {
             result["caret.focusRoute.\(route.rawValue)"] = String(caret.focusRoutes[route] ?? 0)
         }
