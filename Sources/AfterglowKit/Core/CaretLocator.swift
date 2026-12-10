@@ -165,6 +165,8 @@ public struct CaretRequestContext {
     public let appURL: URL?
     public let isElectron: Bool
     public let browserFamily: BrowserFamily
+    /// 焦点入口：仅当 pid 来自系统级 kAXFocusedApplicationAttribute 时为 .axFocus（诊断计数用）。
+    public let focusEntry: FocusRoute?
 
     public init(
         pid: pid_t?,
@@ -174,7 +176,8 @@ public struct CaretRequestContext {
         bundleIdentifier: String?,
         appURL: URL?,
         isElectron: Bool,
-        browserFamily: BrowserFamily = .none
+        browserFamily: BrowserFamily = .none,
+        focusEntry: FocusRoute? = nil
     ) {
         self.pid = pid
         self.mouse = mouse
@@ -184,6 +187,7 @@ public struct CaretRequestContext {
         self.appURL = appURL
         self.isElectron = isElectron
         self.browserFamily = browserFamily
+        self.focusEntry = focusEntry
     }
 }
 
@@ -586,6 +590,45 @@ public final class CaretLocator {
 
     public init() {}
 
+    /// 主线程焦点入口信息：pid 只来自元素引用与 AXUIElementGetPid。
+    private struct FrontmostAppInfo {
+        let pid: pid_t?
+        let bundleIdentifier: String?
+        let appURL: URL?
+        let focusEntry: FocusRoute?
+    }
+
+    /// 焦点入口优先系统级 kAXFocusedApplicationAttribute 取 app/pid，失败回退
+    /// NSWorkspace.frontmostApplication。只读元素引用与 pid，绝不读 system-wide focused 的 kAXValue。
+    private static func frontmostAppInfo() -> FrontmostAppInfo {
+        let system = AXUIElementCreateSystemWide()
+        var value: CFTypeRef?
+        if AXUIElementCopyAttributeValue(
+            system, kAXFocusedApplicationAttribute as CFString, &value
+        ) == .success, let value {
+            let element = value as! AXUIElement
+            var pid: pid_t = 0
+            if AXUIElementGetPid(element, &pid) == .success, pid > 0 {
+                // bundle id / url 由 NSRunningApplication 按 pid 查，不从 AX 读字符串。
+                let running = NSWorkspace.shared.runningApplications
+                    .first { $0.processIdentifier == pid }
+                return FrontmostAppInfo(
+                    pid: pid,
+                    bundleIdentifier: running?.bundleIdentifier,
+                    appURL: running?.bundleURL,
+                    focusEntry: .axFocus
+                )
+            }
+        }
+        let front = NSWorkspace.shared.frontmostApplication
+        return FrontmostAppInfo(
+            pid: front?.processIdentifier,
+            bundleIdentifier: front?.bundleIdentifier,
+            appURL: front?.bundleURL,
+            focusEntry: nil
+        )
+    }
+
     /// 清零诊断（仅内存态）。与后台定位共享锁。
     public func resetDiagnostics() {
         diagnostics = CaretDiagnostics()
@@ -594,21 +637,22 @@ public final class CaretLocator {
 
     /// 发起一次定位；结果和诊断均在回调中投递到主线程。
     public func locate(completion: @escaping (CaretInfo) -> Void) {
-        let frontmost = NSWorkspace.shared.frontmostApplication
+        let appInfo = Self.frontmostAppInfo()
         let screens = NSScreen.screens.map(\.frame)
         let fallback = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
         let context = CaretRequestContext(
-            pid: frontmost?.processIdentifier,
+            pid: appInfo.pid,
             mouse: NSEvent.mouseLocation,
             screens: screens,
             fallbackScreen: fallback,
-            bundleIdentifier: frontmost?.bundleIdentifier,
-            appURL: frontmost?.bundleURL,
+            bundleIdentifier: appInfo.bundleIdentifier,
+            appURL: appInfo.appURL,
             isElectron: ElectronSupport.isElectron(
-                bundleIdentifier: frontmost?.bundleIdentifier,
-                appURL: frontmost?.bundleURL
+                bundleIdentifier: appInfo.bundleIdentifier,
+                appURL: appInfo.appURL
             ),
-            browserFamily: BrowserSupport.family(bundleIdentifier: frontmost?.bundleIdentifier)
+            browserFamily: BrowserSupport.family(bundleIdentifier: appInfo.bundleIdentifier),
+            focusEntry: appInfo.focusEntry
         )
 
         axQueue.async { [weak self] in
@@ -641,6 +685,10 @@ public final class CaretLocator {
         let start = Date.timeIntervalSinceReferenceDate
         snapshot.markerSymbolsAvailable = AGax.markerSymbolsAvailable
         snapshot.browserFamily = context.browserFamily
+        // 焦点入口计数：系统级 kAXFocusedApplicationAttribute 命中（与定位路径计数并列）。
+        if let entry = context.focusEntry {
+            snapshot.focusRoutes[entry, default: 0] += 1
+        }
 
         guard let pid = context.pid, pid > 0 else {
             snapshot.focusRoutes[.mouseOnly, default: 0] += 1
@@ -672,6 +720,7 @@ public final class CaretLocator {
             app: app,
             context: context,
             deadline: start + Self.roundBudget,
+            family: context.browserFamily,
             onRoute: { route in
                 snapshot.focusRoutes[route, default: 0] += 1
             }

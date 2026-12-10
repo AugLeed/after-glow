@@ -1189,6 +1189,151 @@ final class AfterglowKitTests: XCTestCase {
             $0.rawValue == payload["browserFamily"]
         })
     }
+
+    // MARK: - v0.7.1 定位小增量（AXComboBox / AXContents / 浏览器预算）
+
+    func testV071ComboBoxAcceptedAsEditableCapability() {
+        let combo = FocusCapabilitySnapshot(
+            role: "AXComboBox",
+            attributeNames: Set(["AXSelectedTextRange", "AXSelectedTextMarkerRange"]),
+            frame: CGRect(x: 0, y: 0, width: 300, height: 24)
+        )
+        let verdict = FocusCapabilityResolver.score(snapshot: combo)
+        XCTAssertTrue(FocusCapabilityResolver.editableRoles.contains("AXComboBox"))
+        XCTAssertTrue(verdict.supported)
+        XCTAssertFalse(verdict.isSecure)
+        // 10 基础 + 4 几何 + 3 marker（无 AXValue 属性名）
+        XCTAssertEqual(verdict.score, 17)
+    }
+
+    func testV071BFSVisitsContentsChildAndDedupes() {
+        let target = FakeAXNode(
+            role: "AXTextField",
+            attributeNames: Set(["AXSelectedTextRange"]),
+            frame: CGRect(x: 100, y: 100, width: 120, height: 20)
+        )
+        let bridge = FakeAXNode(role: "AXGroup")
+        let root = FakeAXNode(role: "AXWindow")
+        // target 只能经 contents 到达：children 一路为空。
+        root.contents = [bridge]
+        bridge.contents = [target]
+
+        var snapshotCount = 0
+        let best = FocusEditableBFS.best(
+            root: root,
+            childrenOf: { $0.children },
+            contentsOf: { $0.contents },
+            snapshotOf: { node in
+                snapshotCount += 1
+                return node.snapshot
+            },
+            keyOf: { ObjectIdentifier($0) },
+            mouse: CGPoint(x: 110, y: 110),
+            budget: .default,
+            now: { 0 },
+            deadline: 1
+        )
+        XCTAssertTrue(best?.value === target, "AXContents 子节点必须能被 BFS 命中")
+        XCTAssertEqual(snapshotCount, 3, "root/bridge/target 各访问一次")
+
+        // 同一节点同时挂在 children 与 contents 时，同一预算内只访问一次。
+        let shared = FakeAXNode(role: "AXGroup")
+        let sharedRoot = FakeAXNode(role: "AXWindow")
+        sharedRoot.children = [shared]
+        sharedRoot.contents = [shared]
+        var sharedCount = 0
+        _ = FocusEditableBFS.best(
+            root: sharedRoot,
+            childrenOf: { $0.children },
+            contentsOf: { $0.contents },
+            snapshotOf: { node in
+                if node === shared { sharedCount += 1 }
+                return node.snapshot
+            },
+            keyOf: { ObjectIdentifier($0) },
+            mouse: .zero,
+            budget: .default,
+            now: { 0 },
+            deadline: 1
+        )
+        XCTAssertEqual(sharedCount, 1, "children+contents 重叠节点不得重复计预算")
+    }
+
+    func testV071BFSBudgetPureFunction() {
+        XCTAssertEqual(FocusBFSBudget.default, FocusBFSBudget(maxDepth: 6, maxNodes: 120))
+        XCTAssertEqual(FocusBFSBudget.browser, FocusBFSBudget(maxDepth: 8, maxNodes: 200))
+        XCTAssertEqual(FocusBFSBudget.forFamily(.none), .default)
+        XCTAssertEqual(FocusBFSBudget.forFamily(.chromium), .browser)
+        XCTAssertEqual(FocusBFSBudget.forFamily(.webkit), .browser)
+        XCTAssertEqual(FocusBFSBudget.forFamily(.gecko), .browser)
+        XCTAssertEqual(
+            FocusBFSBudget(maxDepth: -1, maxNodes: -5), FocusBFSBudget(maxDepth: 0, maxNodes: 0)
+        )
+    }
+
+    func testV071BFSStopsExpandingWhenDeadlinePassed() {
+        let target = FakeAXNode(
+            role: "AXTextField",
+            attributeNames: Set(["AXSelectedTextRange"]),
+            frame: CGRect(x: 100, y: 100, width: 20, height: 20)
+        )
+        let root = FakeAXNode(role: "AXWindow")
+        root.children = [target]
+
+        var expansions = 0
+        let expired = FocusEditableBFS.best(
+            root: root,
+            childrenOf: { node in expansions += 1; return node.children },
+            contentsOf: { $0.contents },
+            snapshotOf: { $0.snapshot },
+            keyOf: { ObjectIdentifier($0) },
+            mouse: CGPoint(x: 110, y: 110),
+            budget: .default,
+            now: { 2 },
+            deadline: 1
+        )
+        XCTAssertNil(expired)
+        XCTAssertEqual(expansions, 0, "超时后不得再展开子节点")
+
+        // 时钟推进：只在截止前展开，超时立即停，不靠节点数硬撑。
+        var clock = 0.0
+        let partial = FocusEditableBFS.best(
+            root: root,
+            childrenOf: { node in clock += 1; return node.children },
+            contentsOf: { $0.contents },
+            snapshotOf: { $0.snapshot },
+            keyOf: { ObjectIdentifier($0) },
+            mouse: CGPoint(x: 110, y: 110),
+            budget: .browser,
+            now: { clock },
+            deadline: 2
+        )
+        XCTAssertTrue(partial?.value === target)
+        XCTAssertEqual(clock, 2, "时钟推进到截止即停，不继续展开下一层")
+    }
+
+    func testV071FocusRouteAxFocusKeyStaysWhitelisted() {
+        XCTAssertEqual(FocusRoute.axFocus.rawValue, "axFocus")
+        let diagnostics = AppDiagnostics()
+        var caret = CaretDiagnostics()
+        caret.focusRoutes[.axFocus] = 2
+        diagnostics.updateCaret(caret)
+        XCTAssertEqual(diagnostics.payload()["caret.focusRoute.axFocus"], "2")
+    }
+}
+
+private final class FakeAXNode: Equatable {
+    let snapshot: FocusCapabilitySnapshot
+    var children: [FakeAXNode] = []
+    var contents: [FakeAXNode] = []
+
+    init(role: String, attributeNames: Set<String> = [], frame: CGRect? = nil) {
+        snapshot = FocusCapabilitySnapshot(
+            role: role, attributeNames: attributeNames, frame: frame
+        )
+    }
+
+    static func == (lhs: FakeAXNode, rhs: FakeAXNode) -> Bool { lhs === rhs }
 }
 
 private final class FakeCaretProvider: CaretProviding {

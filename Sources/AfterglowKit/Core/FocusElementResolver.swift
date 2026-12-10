@@ -6,6 +6,7 @@ import Foundation
 /// 焦点解析路由（纯枚举，供真机诊断判断哪条来源命中；无坐标 / 无文本）。
 /// rawValue 即写进诊断计数的 key 名。
 public enum FocusRoute: String, Codable, CaseIterable, Equatable, Sendable {
+    case axFocus = "axFocus"     // R0 系统级 kAXFocusedApplicationAttribute 取入口 pid（不改定位路径）
     case appFocus = "appFocus"   // R1 应用级 kAXFocusedUIElement（钉钉命中）
     case nearFocus = "nearFocus" // R2 焦点附近 BFS 找可编辑候选（微信主路径）
     case hitTest = "hitTest"     // R5 鼠标位置 hit-test / 祖先链兜底
@@ -45,7 +46,7 @@ public struct FocusCapabilityScore: Equatable, Sendable {
 public enum FocusCapabilityResolver {
     /// 可编辑角色白名单（只读 role 字符串，属枚举非内容）。
     public static let editableRoles: Set<String> = [
-        "AXTextField", "AXTextArea", "AXSecureTextField",
+        "AXTextField", "AXTextArea", "AXSecureTextField", "AXComboBox",
     ]
     /// 选区能力二选一即为必需。
     static let selectionAttributes: Set<String> = [
@@ -118,6 +119,79 @@ public enum FocusCandidateSelector {
     }
 }
 
+/// 有界 BFS 预算（纯值类型）。浏览器族放宽到 8 层 / 200 节点；时间预算仍由调用方
+/// roundBudget（0.20s）截断，放宽节点数不牺牲延迟。
+public struct FocusBFSBudget: Equatable, Sendable {
+    public let maxDepth: Int
+    public let maxNodes: Int
+
+    public init(maxDepth: Int, maxNodes: Int) {
+        self.maxDepth = max(0, maxDepth)
+        self.maxNodes = max(0, maxNodes)
+    }
+
+    /// 非浏览器：保持 v0.7 原有预算。
+    public static let `default` = FocusBFSBudget(maxDepth: 6, maxNodes: 120)
+    /// 浏览器族：Chromium 部分树更深，放宽层数与节点数。
+    public static let browser = FocusBFSBudget(maxDepth: 8, maxNodes: 200)
+
+    /// 纯函数：仅由浏览器族枚举选预算，不读取任何元素内容。
+    public static func forFamily(_ family: BrowserFamily) -> FocusBFSBudget {
+        family == .none ? `default` : browser
+    }
+}
+
+/// 有界 BFS 纯函数：把 kAXChildrenAttribute 与 kAXContentsAttribute 两路子节点合并展开，
+/// 同一 visited / deadline 预算内按节点身份去重；maxDepth、maxNodes、deadline 任一触顶
+/// 即停止展开。生产传 AXUIElement，单测传 FakeNode，便于验证 AXContents 命中与超时停展。
+public enum FocusEditableBFS {
+    public static func best<Node: Equatable>(
+        root: Node,
+        childrenOf: (Node) -> [Node],
+        contentsOf: (Node) -> [Node] = { _ in [] },
+        snapshotOf: (Node) -> FocusCapabilitySnapshot,
+        keyOf: (Node) -> ObjectIdentifier,
+        mouse: CGPoint,
+        budget: FocusBFSBudget,
+        now: () -> TimeInterval,
+        deadline: TimeInterval
+    ) -> FocusCandidate<Node>? {
+        var level: [Node] = [root]
+        var visited: Set<ObjectIdentifier> = []
+        var best: FocusCandidate<Node>?
+        var bestScore = -1
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+
+        for _ in 0..<budget.maxDepth {
+            guard !level.isEmpty, visited.count < budget.maxNodes,
+                  now() < deadline else { break }
+            var next: [Node] = []
+            for node in level {
+                guard visited.count < budget.maxNodes, now() < deadline else { break }
+                // children 与 contents 可能指向同一节点：同一预算内只访问一次。
+                guard visited.insert(keyOf(node)).inserted else { continue }
+                let snap = snapshotOf(node)
+                let verdict = FocusCapabilityResolver.score(snapshot: snap)
+                if verdict.supported {
+                    let distance = snap.frame.map {
+                        hypot($0.midX - mouse.x, $0.midY - mouse.y)
+                    } ?? CGFloat.greatestFiniteMagnitude
+                    if verdict.score > bestScore ||
+                        (verdict.score == bestScore && distance < bestDistance) {
+                        best = FocusCandidate(snapshot: snap, value: node)
+                        bestScore = verdict.score
+                        bestDistance = distance
+                    }
+                }
+                next.append(contentsOf: childrenOf(node))
+                next.append(contentsOf: contentsOf(node))
+            }
+            level = next
+        }
+        return best
+    }
+}
+
 /// marker 策略（诊断枚举）。
 public enum MarkerPlan: String, Codable, CaseIterable, Equatable, Sendable {
     case direct = "direct"      // 直传 AXSelectedTextMarkerRange → bounds（微信已验证）
@@ -159,18 +233,20 @@ public struct FocusResolution {
 /// R1 应用级焦点 → R2 焦点附近 BFS 可编辑候选 → R5 鼠标 hit-test / 祖先链。
 /// 只枚举角色、属性名与几何，绝不读取输入文字内容。
 public enum FocusElementResolver {
-    /// 有界 BFS 参数。
-    public static let maxDepth = 6
-    public static let maxNodes = FocusCandidateSelector.defaultMaxNodes
+    /// 有界 BFS 参数（非浏览器默认值；浏览器族由 forFamily 放宽）。
+    public static let maxDepth = FocusBFSBudget.default.maxDepth
+    public static let maxNodes = FocusBFSBudget.default.maxNodes
 
     /// 主入口：拿到一个可用的可编辑元素。返回 nil 表示只剩鼠标兜底。
-    /// onRoute 回调用于记诊断计数（同步、每次成功定位恰好一次）。
+    /// family 决定 BFS 预算；onRoute 回调用于记诊断计数（同步、每次成功定位恰好一次）。
     public static func resolve(
         app: AXUIElement,
         context: CaretRequestContext,
         deadline: TimeInterval,
+        family: BrowserFamily = .none,
         onRoute: (FocusRoute) -> Void
     ) -> FocusResolution? {
+        let budget = FocusBFSBudget.forFamily(family)
         // R1：现有应用级 kAXFocusedUIElement（钉钉命中），保留原语义不强加能力打分。
         if let focused = focusedElement(of: app) {
             onRoute(.appFocus)
@@ -188,7 +264,9 @@ public enum FocusElementResolver {
         if let hit = hitTestElement(appKitMouse: context.mouse) { roots.append(hit) }
         roots.append(contentsOf: windowRoots(of: app))
         for root in roots {
-            if let best = searchEditable(near: root, axMouse: axMouse, deadline: deadline) {
+            if let best = searchEditable(
+                near: root, axMouse: axMouse, deadline: deadline, budget: budget
+            ) {
                 onRoute(.nearFocus)
                 return FocusResolution(
                     element: best.value,
@@ -276,46 +354,34 @@ public enum FocusElementResolver {
         FocusCapabilityResolver.isSecure(role: snapshot.role)
     }
 
-    /// 有界 BFS：逐层展开，统计访问节点，先用能力分再用离鼠标距离择优。
+    /// 有界 BFS：kAXChildrenAttribute + kAXContentsAttribute 两路展开，同一预算内去重。
     private static func searchEditable(
         near root: AXUIElement,
         axMouse: CGPoint,
-        deadline: TimeInterval
+        deadline: TimeInterval,
+        budget: FocusBFSBudget
     ) -> FocusCandidate<AXUIElement>? {
-        var level: [AXUIElement] = [root]
-        var visited = 0
-        var best: FocusCandidate<AXUIElement>?
-        var bestScore = -1
-        var bestDistance = CGFloat.greatestFiniteMagnitude
+        FocusEditableBFS.best(
+            root: root,
+            childrenOf: { axChildren(of: $0) },
+            contentsOf: { axContents(of: $0) },
+            snapshotOf: { snapshot(of: $0) },
+            keyOf: { ObjectIdentifier($0) },
+            mouse: axMouse,
+            budget: budget,
+            now: { Date.timeIntervalSinceReferenceDate },
+            deadline: deadline
+        )
+    }
 
-        for _ in 0..<maxDepth {
-            guard !level.isEmpty, visited < maxNodes,
-                  Date.timeIntervalSinceReferenceDate < deadline else { break }
-            var next: [AXUIElement] = []
-            for element in level {
-                guard visited < maxNodes,
-                      Date.timeIntervalSinceReferenceDate < deadline else { break }
-                visited += 1
-                let snap = snapshot(of: element)
-                let verdict = FocusCapabilityResolver.score(snapshot: snap)
-                if verdict.supported {
-                    let distance = snap.frame.map {
-                        hypot($0.midX - axMouse.x, $0.midY - axMouse.y)
-                    } ?? CGFloat.greatestFiniteMagnitude
-                    if verdict.score > bestScore ||
-                        (verdict.score == bestScore && distance < bestDistance) {
-                        best = FocusCandidate(snapshot: snap, value: element)
-                        bestScore = verdict.score
-                        bestDistance = distance
-                    }
-                }
-                if let children = AGax.attribute(kAXChildrenAttribute, from: element) as? [AXUIElement] {
-                    next.append(contentsOf: children)
-                }
-            }
-            level = next
-        }
-        return best
+    /// 只读 kAXChildrenAttribute 的子节点（元素引用，非文字）。
+    private static func axChildren(of element: AXUIElement) -> [AXUIElement] {
+        AGax.attribute(kAXChildrenAttribute, from: element) as? [AXUIElement] ?? []
+    }
+
+    /// Chromium 部分树用 kAXContentsAttribute 暴露可编辑节点；只读元素引用。
+    private static func axContents(of element: AXUIElement) -> [AXUIElement] {
+        AGax.attribute(kAXContentsAttribute, from: element) as? [AXUIElement] ?? []
     }
 
     /// 从 hit-test 元素沿 parent 链向上找可编辑元素（最多 6 层）。
