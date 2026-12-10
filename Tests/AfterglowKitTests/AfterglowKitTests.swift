@@ -288,6 +288,37 @@ final class AfterglowKitTests: XCTestCase {
         }
     }
 
+    /// 回归：buffer 格式必须单声道，且与 renderFormat 一致。
+    /// 真机无声的根因是节点按默认双声道连接、buffer 却是单声道，
+    /// scheduleBuffer 因声道数不匹配抛 NSException 被桥接吞掉，表现为永久无声。
+    func testRenderBufferFormatIsMonoAndMatchesRenderFormat() {
+        XCTAssertEqual(SoundSynthesis.renderFormat.channelCount, 1)
+        for sound in SoundID.allCases {
+            let buffer = SoundSynthesis.renderBuffer(for: sound)
+            XCTAssertEqual(buffer.format.channelCount, SoundSynthesis.renderFormat.channelCount,
+                           "\(sound.rawValue) 的 buffer 声道数必须与节点连接格式一致")
+            XCTAssertEqual(buffer.format.sampleRate, SoundSynthesis.renderFormat.sampleRate)
+        }
+    }
+
+    /// 回归：单声道连接的节点对单声道 buffer 调度不得抛异常（真机有声的最小验证）。
+    func testMonoNodeSchedulesBufferWithoutException() {
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: SoundSynthesis.renderFormat)
+        XCTAssertNoThrow(try engine.start())
+        if !player.isPlaying { player.play() }
+        XCTAssertEqual(player.outputFormat(forBus: 0).channelCount, 1)
+        for _ in 0..<20 {
+            var error: NSError?
+            let ok = AGSafeScheduleBuffer(player, SoundSynthesis.renderBuffer(for: .dewdrop), 0, &error)
+            XCTAssertTrue(ok, "单声道连接下调度应成功，不应因声道不匹配抛异常: \(error?.localizedDescription ?? "")")
+        }
+        player.stop()
+        engine.stop()
+    }
+
     func testPermissionDisplayDerivesFromPublishedState() {
         XCTAssertFalse(PermissionDisplay.accessibilityGranted(for: .needsAccessibility))
         XCTAssertTrue(PermissionDisplay.accessibilityGranted(for: .needsInputMonitoring))

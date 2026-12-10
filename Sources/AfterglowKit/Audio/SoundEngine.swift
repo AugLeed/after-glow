@@ -64,6 +64,11 @@ private struct SeededNoise {
 public enum SoundSynthesis {
     public static let sampleRate: Int = 44_100
 
+    /// 渲染 buffer 与节点连接必须共用同一格式（单声道），否则声道数不匹配会抛 NSException。
+    public static let renderFormat = AVAudioFormat(
+        standardFormatWithSampleRate: Double(sampleRate), channels: 1
+    )!
+
     public static func duration(for sound: SoundID) -> Double {
         switch sound {
         case .dewdrop: return 0.085
@@ -131,7 +136,7 @@ public enum SoundSynthesis {
     }
 
     public static func renderBuffer(for sound: SoundID) -> AVAudioPCMBuffer {
-        let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1)!
+        let format = renderFormat
         let frameCount = AVAudioFrameCount(Double(sampleRate) * duration(for: sound))
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount)!
         buffer.frameLength = frameCount
@@ -588,7 +593,10 @@ public final class SoundEngine {
         let newEngine = AVAudioEngine()
         let newPlayer = AVAudioPlayerNode()
         newEngine.attach(newPlayer)
-        newEngine.connect(newPlayer, to: newEngine.mainMixerNode, format: nil)
+        // 根因修复：buffer 由 SoundSynthesis 渲染为单声道；若让系统按默认双声道连接，
+        // scheduleBuffer 时声道数不匹配会抛 ObjC NSException（被桥接吞掉后表现为永久无声）。
+        // 连接时显式指定与 buffer 一致的单声道格式。
+        newEngine.connect(newPlayer, to: newEngine.mainMixerNode, format: SoundSynthesis.renderFormat)
         newPlayer.volume = volume
 
         stateLock.lock()
