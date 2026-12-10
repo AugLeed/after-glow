@@ -1,0 +1,200 @@
+import CoreGraphics
+import Foundation
+
+/// 轨迹与面板的纯坐标几何：锚点归一、AX↔AppKit 转换、屏幕选择、画布 clamp、局部坐标。
+/// 全部是值类型计算，不触碰 NSScreen / AX，便于单测。
+public enum TrailGeometry {
+    // 用户已拍板的默认值
+    public static let lineTolerance: CGFloat = 6            // 同行判定 max(6, 0.6 × 行高)
+    public static let lineHeightRatio: CGFloat = 0.6
+    public static let trailLineWidth: CGFloat = 2           // 轨迹线宽
+    public static let trailLengthLimit: CGFloat = 320       // 单行轨迹长度上限（截尾保头部）
+    public static let mouseOffsetX: CGFloat = 12            // 气泡相对鼠标右移
+    public static let mouseOffsetY: CGFloat = 14            // 气泡相对鼠标下移
+
+    // 面板内边距与上限
+    public static let panelInsetX: CGFloat = 16
+    public static let panelInsetTop: CGFloat = 14
+    public static let panelInsetBottom: CGFloat = 28
+    public static let panelMaxWidth: CGFloat = 1200
+    public static let panelMaxHeight: CGFloat = 200
+    public static let mousePanelSize = CGSize(width: 260, height: 40)
+
+    // 气泡在面板（isFlipped = true，左上原点）内的局部锚点
+    public static let caretBubbleAnchor = CGPoint(x: 4, y: 38)
+    public static let mouseBubbleAnchor = CGPoint(x: 4, y: 4)
+
+    public struct PanelGeometry {
+        public let axFrame: CGRect
+        public let appKitFrame: CGRect
+        public let startLocal: CGPoint
+        public let endLocal: CGPoint
+
+        public init(
+            axFrame: CGRect,
+            appKitFrame: CGRect,
+            startLocal: CGPoint,
+            endLocal: CGPoint
+        ) {
+            self.axFrame = axFrame
+            self.appKitFrame = appKitFrame
+            self.startLocal = startLocal
+            self.endLocal = endLocal
+        }
+    }
+
+    // MARK: - 锚点
+
+    /// 精确来源取行首下沿；降级来源取元素 frame 下沿内缩 2pt（诚实降级，不伪造延伸）。
+    public static func anchor(for rect: CGRect, source: CaretSource) -> CGPoint {
+        switch source {
+        case .focusedElementFrame, .ancestorFrame:
+            return CGPoint(x: rect.minX + 2, y: rect.maxY - 2)
+        case .selectedRangeBounds, .previousCharacterEdge, .visibleRangeBounds, .none:
+            return CGPoint(x: rect.minX, y: rect.maxY)
+        }
+    }
+
+    // MARK: - 坐标转换
+
+    /// AX（左上原点，y 向下）→ AppKit 全局（左下原点，y 向上）。
+    public static func appKitPoint(fromAX ax: CGPoint, screen: CGRect) -> CGPoint {
+        CGPoint(x: ax.x, y: screen.maxY - ax.y)
+    }
+
+    public static func appKitRect(fromAX ax: CGRect, screen: CGRect) -> CGRect {
+        CGRect(
+            x: ax.minX,
+            y: screen.maxY - ax.maxY,
+            width: ax.width,
+            height: ax.height
+        )
+    }
+
+    /// 含 clamp 的数值限制，`hi < lo` 时退化为 lo。
+    public static func clamp(_ value: CGFloat, min lo: CGFloat, max hi: CGFloat) -> CGFloat {
+        Swift.min(Swift.max(value, lo), Swift.max(lo, hi))
+    }
+
+    public static func clampPoint(_ point: CGPoint, in frame: CGRect) -> CGPoint {
+        CGPoint(
+            x: clamp(point.x, min: frame.minX + 1, max: frame.maxX - 1),
+            y: clamp(point.y, min: frame.minY + 1, max: frame.maxY - 1)
+        )
+    }
+
+    /// 屏幕选择：AX 点先按候选屏幕各自翻转，再判断是否落入其 frame。
+    public static func screenFrame(
+        containingAX ax: CGPoint,
+        screens: [CGRect],
+        fallback: CGRect
+    ) -> CGRect {
+        screens.first { screen in
+            screen.contains(appKitPoint(fromAX: ax, screen: screen))
+        } ?? fallback
+    }
+
+    /// 鼠标点已是 AppKit 坐标，绝不翻转。
+    public static func screenFrame(
+        containingAppKit point: CGPoint,
+        screens: [CGRect],
+        fallback: CGRect
+    ) -> CGRect {
+        screens.first { $0.contains(point) } ?? fallback
+    }
+
+    /// 鼠标定位：右移 12pt、下方 14pt；贴近屏幕边缘时收敛回屏内。
+    public static func mousePanelFrame(point: CGPoint, screen: CGRect, size: CGSize) -> CGRect {
+        let left = clamp(point.x + mouseOffsetX, min: screen.minX, max: screen.maxX - size.width)
+        let bottom = max(screen.minY, point.y - mouseOffsetY - size.height)
+        return CGRect(x: left, y: bottom, width: size.width, height: size.height)
+    }
+
+    // MARK: - 轨迹几何
+
+    /// 单行轨迹长度上限：保头部、截尾部。
+    public static func capTrailEnd(start: CGPoint, end: CGPoint, maxLength: CGFloat) -> CGPoint {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let length = hypot(dx, dy)
+        guard length > maxLength, length > 0 else { return end }
+        let scale = maxLength / length
+        return CGPoint(x: start.x + dx * scale, y: start.y + dy * scale)
+    }
+
+    /// 由起点/终点（AX 全局）算面板 frame 与绘制用的局部坐标。
+    /// 顺序严格按方案：期望框 → 选屏 → clamp → 转 AppKit → 之后再算局部坐标。
+    public static func panelGeometry(start: CGPoint, end: CGPoint, in screen: CGRect) -> PanelGeometry {
+        var minX = min(start.x, end.x) - panelInsetX
+        var maxX = max(start.x, end.x) + panelInsetX
+        var minY = min(start.y, end.y) - panelInsetTop
+        var maxY = max(start.y, end.y) + panelInsetBottom
+
+        // 超出上限时保头部（起点一侧），截尾部。
+        if maxX - minX > panelMaxWidth {
+            if end.x >= start.x {
+                minX = start.x - panelInsetX
+                maxX = minX + panelMaxWidth
+            } else {
+                maxX = start.x + panelInsetX
+                minX = maxX - panelMaxWidth
+            }
+        }
+        if maxY - minY > panelMaxHeight {
+            if end.y >= start.y {
+                minY = start.y - panelInsetTop
+                maxY = minY + panelMaxHeight
+            } else {
+                maxY = start.y + panelInsetBottom
+                minY = maxY - panelMaxHeight
+            }
+        }
+
+        var axFrame = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        axFrame.origin.x = clamp(
+            axFrame.minX,
+            min: screen.minX,
+            max: screen.maxX - axFrame.width
+        )
+        axFrame.origin.y = clamp(
+            axFrame.minY,
+            min: screen.minY,
+            max: screen.maxY - axFrame.height
+        )
+
+        let clippedStart = clampPoint(start, in: axFrame)
+        let clippedEnd = clampPoint(end, in: axFrame)
+
+        return PanelGeometry(
+            axFrame: axFrame,
+            appKitFrame: appKitRect(fromAX: axFrame, screen: screen),
+            startLocal: local(clippedStart, in: axFrame),
+            endLocal: local(clippedEnd, in: axFrame)
+        )
+    }
+
+    /// AX 点 → 面板局部坐标。面板 `isFlipped = true`，与 AX 同为左上原点，直接相减。
+    public static func local(_ axPoint: CGPoint, in axFrame: CGRect) -> CGPoint {
+        CGPoint(x: axPoint.x - axFrame.minX, y: axPoint.y - axFrame.minY)
+    }
+}
+
+// MARK: - 提醒锚点决策（纯函数，可单测）
+
+public enum ReminderAnchor {
+    case caret(CGRect)
+    case mouse(CGPoint)
+}
+
+public enum ReminderAnchorResolver {
+    /// 正在键入（2s 会话有效）且有光标 rect 时贴光标；否则贴鼠标。
+    /// 鼠标坐标来自 NSEvent.mouseLocation，已是 AppKit 坐标，这里原样透传。
+    public static func anchor(
+        sessionActive: Bool,
+        caretRect: CGRect?,
+        mouse: CGPoint
+    ) -> ReminderAnchor {
+        if sessionActive, let caretRect { return .caret(caretRect) }
+        return .mouse(mouse)
+    }
+}

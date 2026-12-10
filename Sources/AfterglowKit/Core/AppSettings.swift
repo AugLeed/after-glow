@@ -13,6 +13,7 @@ private struct SettingsSnapshot: Codable {
     var reminders: [ReminderTask] = ReminderTask.defaults
     var sensitiveBundleIDs: [String] = Array(PrivacyGuard.defaultSensitiveBundles)
     var reminderIdleThresholdSeconds: Double = 60
+    var trailPauseSeconds: Double = 2.0
 }
 
 /// 全部用户设置，本地 JSON 持久化。不含任何输入内容字段。
@@ -50,6 +51,10 @@ public final class AppSettings: ObservableObject {
     @Published public var reminderIdleThresholdSeconds: Double {
         didSet { persist() }
     }
+    /// 连续输入轨迹会话阈值（2s）：同时用于「提醒触发时是否在键入」，与 60s 抑制阈值独立。
+    @Published public var trailPauseSeconds: Double {
+        didSet { persist() }
+    }
 
     private let fileURL: URL
     private let persistQueue = DispatchQueue(label: "com.afterglow.settings.persist", qos: .utility)
@@ -83,6 +88,7 @@ public final class AppSettings: ObservableObject {
         self.reminders = snapshot.reminders
         self.sensitiveBundleIDs = snapshot.sensitiveBundleIDs
         self.reminderIdleThresholdSeconds = snapshot.reminderIdleThresholdSeconds
+        self.trailPauseSeconds = snapshot.trailPauseSeconds
         self.isLoading = false
     }
 
@@ -156,7 +162,8 @@ public final class AppSettings: ObservableObject {
             reminderMasterEnabled: reminderMasterEnabled,
             reminders: reminders,
             sensitiveBundleIDs: sensitiveBundleIDs,
-            reminderIdleThresholdSeconds: reminderIdleThresholdSeconds
+            reminderIdleThresholdSeconds: reminderIdleThresholdSeconds,
+            trailPauseSeconds: trailPauseSeconds
         )
     }
 }

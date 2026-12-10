@@ -2,8 +2,9 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// 贴光标的动效画布：余韵条 + 敲击微光 + 主题粒子 + 提醒气泡。
+/// 贴光标的动效画布：连续输入轨迹（2A）+ 余韵条 + 敲击微光 + 主题粒子 + 提醒气泡。
 /// 纯绘制，不持有键盘事件，也不接触输入内容。
+/// 1A：所有元素统一加深色描边/暗影，深底浅底都看得见，不采样背景亮度。
 public final class AfterglowView: NSView {
     private struct Particle {
         var x: CGFloat
@@ -36,13 +37,20 @@ public final class AfterglowView: NSView {
     public private(set) var energy: CGFloat = 0
     public private(set) var isAnimating = false
 
+    /// 轨迹层局部坐标（面板 isFlipped = true，左上原点）。
+    private var trailStart: CGPoint?
+    private var trailEnd: CGPoint?
+    /// 气泡/次级元素的局部锚点，由 Coordinator 按光标或鼠标分别设置。
+    public var bubbleAnchor: CGPoint = TrailGeometry.caretBubbleAnchor
+    private var effectAnchor: CGPoint = CGPoint(x: 4, y: 18)
+
     private var particles: [Particle] = []
     private var microGlows: [MicroGlow] = []
     private var bubble: Bubble?
     private var lastKeyAt: TimeInterval = 0
     private var lastTickAt: TimeInterval = 0
-    private var baseX: CGFloat { 4 }
-    private var baseY: CGFloat { 18 }
+    private var baseX: CGFloat { effectAnchor.x }
+    private var baseY: CGFloat { effectAnchor.y }
 
     public init(theme: ThemeDefinition, barLength: CGFloat) {
         self.theme = theme
@@ -57,6 +65,18 @@ public final class AfterglowView: NSView {
     public override var isFlipped: Bool { true }
 
     // MARK: - 事件输入
+
+    /// 设置轨迹段（局部坐标）。传 nil 清空；清空后渲染循环不再因轨迹而续命。
+    public func setTrail(start: CGPoint?, end: CGPoint?) {
+        trailStart = start
+        trailEnd = end
+        if let end { effectAnchor = end }
+        if start != nil && end != nil { isAnimating = true }
+    }
+
+    public func setBubbleAnchor(_ point: CGPoint) {
+        bubbleAnchor = point
+    }
 
     /// 一次敲击：余韵条生长一点，留一点微光，并按主题生成粒子。
     public func registerKey(now: TimeInterval = Date.timeIntervalSinceReferenceDate) {
@@ -82,6 +102,7 @@ public final class AfterglowView: NSView {
     }
 
     /// 每帧推进状态。停手超过 idleSleepSeconds 后能量归零并停止动画（CPU 近 0）。
+    /// 轨迹存在性单独计入，保证 2s 会话窗口内渲染循环不停。
     public func tick(now: TimeInterval, idleSleepSeconds: Double) {
         let dt = lastTickAt == 0 ? 0 : max(0, min(0.1, now - lastTickAt))
         lastTickAt = now
@@ -103,7 +124,8 @@ public final class AfterglowView: NSView {
 
         if let active = bubble, now - active.startedAt > active.duration { bubble = nil }
 
-        isAnimating = energy > 0
+        isAnimating = trailStart != nil && trailEnd != nil
+            || energy > 0
             || !microGlows.isEmpty
             || !particles.isEmpty
             || bubble != nil
@@ -115,35 +137,123 @@ public final class AfterglowView: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(dirtyRect)
 
+        if trailStart != nil && trailEnd != nil { drawTrail(in: ctx) }
         if energy > 0 { drawAfterglowBar(in: ctx) }
         for glow in microGlows { drawMicroGlow(glow, in: ctx) }
         for particle in particles { drawParticle(particle, in: ctx) }
         if let bubble { drawBubble(bubble, in: ctx) }
     }
 
+    // MARK: 2A 轨迹：渐变线 + 头部微光，不撒粒子
+
+    private func drawTrail(in ctx: CGContext) {
+        guard let start = trailStart, let end = trailEnd else { return }
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        guard hypot(dx, dy) > 0.5 else { return }
+
+        let halfWidth = TrailGeometry.trailLineWidth / 2
+
+        // 1A：暗底描边（比线宽多 2pt）
+        ctx.saveGState()
+        ctx.beginPath()
+        appendCapsule(ctx, from: start, to: end, radius: halfWidth + 1)
+        theme.outlineColor.setFill()
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // 渐变线：clip 到胶囊形路径后画线性渐变（起点淡、头部亮）
+        ctx.saveGState()
+        ctx.beginPath()
+        appendCapsule(ctx, from: start, to: end, radius: halfWidth)
+        ctx.clip()
+        let colors = [
+            theme.glow.withAlphaComponent(0.25).cgColor,
+            theme.accent.withAlphaComponent(0.9).cgColor,
+        ] as CFArray
+        if let gradient = CGGradient(
+            colorsSpace: CGColorSpaceCreateDeviceRGB(),
+            colors: colors,
+            locations: [0, 1]
+        ) {
+            ctx.drawLinearGradient(gradient, start: start, end: end, options: [])
+        }
+        ctx.restoreGState()
+
+        // 头部微光：先暗底 halo 再主题 glow
+        radial(center: end, radius: 11,
+               color: theme.outlineColor.withAlphaComponent(0.45), in: ctx)
+        radial(center: end, radius: 9,
+               color: theme.glow.withAlphaComponent(0.5), in: ctx)
+    }
+
+    /// 细长四边形 + 两端圆帽，构成一条胶囊路径。
+    private func appendCapsule(_ ctx: CGContext, from start: CGPoint, to end: CGPoint, radius: CGFloat) {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let length = hypot(dx, dy)
+        guard length > 0 else { return }
+        let nx = -dy / length * radius
+        let ny = dx / length * radius
+        ctx.move(to: CGPoint(x: start.x + nx, y: start.y + ny))
+        ctx.addLine(to: CGPoint(x: end.x + nx, y: end.y + ny))
+        ctx.addLine(to: CGPoint(x: end.x - nx, y: end.y - ny))
+        ctx.addLine(to: CGPoint(x: start.x - nx, y: start.y - ny))
+        ctx.closePath()
+        ctx.addEllipse(in: CGRect(
+            x: start.x - radius, y: start.y - radius,
+            width: radius * 2, height: radius * 2
+        ))
+        ctx.addEllipse(in: CGRect(
+            x: end.x - radius, y: end.y - radius,
+            width: radius * 2, height: radius * 2
+        ))
+    }
+
     private func drawAfterglowBar(in ctx: CGContext) {
         let width = max(2, barLength * energy)
         let rect = NSRect(x: baseX, y: baseY - 12, width: width, height: 2.4)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 1.2, yRadius: 1.2)
-        theme.glow.withAlphaComponent(theme.barOpacity * energy).setFill()
-        path.fill()
 
-        // 缓慢呼吸的柔光底
-        let halo = NSRect(x: baseX - 4, y: baseY - 16, width: width + 10, height: 10)
+        // 1A：深色圆角底（宽度 +1.6）
+        theme.outlineColor.setFill()
+        NSBezierPath(
+            roundedRect: rect.insetBy(dx: -0.8, dy: -0.8),
+            xRadius: 2, yRadius: 2
+        ).fill()
+
+        theme.glow.withAlphaComponent(theme.barOpacity * energy).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 1.2, yRadius: 1.2).fill()
+
+        // 缓慢呼吸的柔光底（先暗 halo 再主题 glow）
+        radial(center: CGPoint(x: baseX + width / 2, y: baseY - 11),
+               radius: max(6, width / 2),
+               color: theme.outlineColor.withAlphaComponent(0.30 * energy),
+               in: ctx)
         radial(center: CGPoint(x: baseX + width / 2, y: baseY - 11),
                radius: max(6, width / 2),
                color: theme.glow.withAlphaComponent(0.10 * energy),
                in: ctx)
-        _ = halo
     }
 
     private func drawMicroGlow(_ glow: MicroGlow, in ctx: CGContext) {
         let progress = CGFloat(glow.age / 0.6)
         let alpha = (1 - progress) * 0.55
         radial(center: CGPoint(x: glow.x, y: glow.y),
+               radius: 8 + progress * 10,
+               color: theme.outlineColor.withAlphaComponent(alpha * 0.6),
+               in: ctx)
+        radial(center: CGPoint(x: glow.x, y: glow.y),
                radius: 7 + progress * 9,
                color: theme.glow.withAlphaComponent(alpha),
                in: ctx)
+    }
+
+    private func fillOutlined(_ path: NSBezierPath, with color: NSColor) {
+        theme.outlineColor.withAlphaComponent(color.alphaComponent * 0.8).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+        color.setFill()
+        path.fill()
     }
 
     private func drawParticle(_ p: Particle, in ctx: CGContext) {
@@ -157,19 +267,29 @@ public final class AfterglowView: NSView {
             ctx.saveGState()
             ctx.translateBy(x: center.x, y: center.y)
             ctx.rotate(by: CGFloat(p.angle))
-            color.setFill()
-            NSBezierPath(ovalIn: NSRect(x: -p.size / 2, y: -p.size, width: p.size, height: p.size * 2)).fill()
+            fillOutlined(
+                NSBezierPath(ovalIn: NSRect(
+                    x: -p.size / 2, y: -p.size, width: p.size, height: p.size * 2
+                )),
+                with: color
+            )
             ctx.restoreGState()
 
         case .koi:
-            color.setFill()
-            NSBezierPath(ovalIn: NSRect(x: center.x - p.size, y: center.y - p.size / 2,
-                                        width: p.size * 2, height: p.size)).fill()
+            fillOutlined(
+                NSBezierPath(ovalIn: NSRect(
+                    x: center.x - p.size, y: center.y - p.size / 2,
+                    width: p.size * 2, height: p.size
+                )),
+                with: color
+            )
             // 尾鳍扫出的涟漪
             let ripple = theme.glow.withAlphaComponent(alpha * 0.35)
             ripple.setStroke()
-            let ring = NSBezierPath(ovalIn: NSRect(x: center.x - p.size * 3, y: center.y - p.size * 1.6,
-                                                   width: p.size * 5, height: p.size * 3.2))
+            let ring = NSBezierPath(ovalIn: NSRect(
+                x: center.x - p.size * 3, y: center.y - p.size * 1.6,
+                width: p.size * 5, height: p.size * 3.2
+            ))
             ring.lineWidth = 0.8
             ring.stroke()
 
@@ -177,24 +297,39 @@ public final class AfterglowView: NSView {
             let stem = NSBezierPath()
             stem.move(to: NSPoint(x: baseX, y: baseY - 10))
             stem.line(to: center)
+            theme.outlineColor.withAlphaComponent(alpha * 0.7).setStroke()
+            stem.lineWidth = 2
+            stem.stroke()
             theme.primary.withAlphaComponent(alpha * 0.7).setStroke()
             stem.lineWidth = 0.9
             stem.stroke()
-            color.setFill()
-            NSBezierPath(ovalIn: NSRect(x: center.x - p.size, y: center.y - p.size / 2,
-                                        width: p.size * 2, height: p.size)).fill()
+            fillOutlined(
+                NSBezierPath(ovalIn: NSRect(
+                    x: center.x - p.size, y: center.y - p.size / 2,
+                    width: p.size * 2, height: p.size
+                )),
+                with: color
+            )
 
         case .firefly:
             let flicker = 0.7 + 0.3 * sin(p.phase * 3)
+            radial(center: center,
+                   radius: p.size * 3,
+                   color: theme.outlineColor.withAlphaComponent(alpha * CGFloat(flicker) * 0.6),
+                   in: ctx)
             radial(center: center,
                    radius: p.size * 2.6,
                    color: theme.glow.withAlphaComponent(alpha * CGFloat(flicker)),
                    in: ctx)
 
         case .snow:
-            color.setFill()
-            NSBezierPath(ovalIn: NSRect(x: center.x - p.size / 2, y: center.y - p.size / 2,
-                                        width: p.size, height: p.size)).fill()
+            fillOutlined(
+                NSBezierPath(ovalIn: NSRect(
+                    x: center.x - p.size / 2, y: center.y - p.size / 2,
+                    width: p.size, height: p.size
+                )),
+                with: color
+            )
         }
     }
 
@@ -212,13 +347,22 @@ public final class AfterglowView: NSView {
         let font = NSFont.systemFont(ofSize: 11, weight: .medium)
         let textWidth = NSString(string: bubble.text).size(withAttributes: [.font: font]).width
         let width = min(248, textWidth + 42)
-        let rect = NSRect(x: baseX, y: 38, width: width, height: 22)
+        let rect = NSRect(x: bubbleAnchor.x, y: bubbleAnchor.y, width: width, height: 22)
 
         let path = NSBezierPath(roundedRect: rect, xRadius: 11, yRadius: 11)
-        theme.primary.withAlphaComponent(0.14 * alpha).setFill()
+
+        // 1A：深色 1pt 描边 + blur 2 暗影，文字用 inkColor
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: 2), blur: 2,
+            color: theme.outlineColor.withAlphaComponent(0.6).cgColor
+        )
+        theme.primary.withAlphaComponent(0.18 * alpha).setFill()
         path.fill()
-        theme.accent.withAlphaComponent(0.35 * alpha).setStroke()
-        path.lineWidth = 0.8
+        ctx.restoreGState()
+
+        theme.outlineColor.withAlphaComponent(0.85 * alpha).setStroke()
+        path.lineWidth = 1
         path.stroke()
 
         if let image = NSImage(systemSymbolName: bubble.symbol, accessibilityDescription: nil)?
@@ -229,10 +373,9 @@ public final class AfterglowView: NSView {
             in: NSRect(x: rect.minX + 27, y: rect.minY + 5, width: width - 32, height: 14),
             withAttributes: [
                 .font: font,
-                .foregroundColor: theme.accent.withAlphaComponent(0.9 * alpha),
+                .foregroundColor: theme.inkColor.withAlphaComponent(0.95 * alpha),
             ]
         )
-        _ = ctx
     }
 
     private func radial(center: CGPoint, radius: CGFloat, color: NSColor, in ctx: CGContext) {

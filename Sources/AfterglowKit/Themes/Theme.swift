@@ -85,6 +85,16 @@ public struct ThemeDefinition {
         self.driftSpeed = driftSpeed
         self.style = style
     }
+
+    // MARK: - 1A 白底可见派生色（不改写主题色本体）
+
+    /// 统一深色描边/暗影：深底浅底都看得见，不做背景亮度采样。
+    public var outlineColor: NSColor { NSColor(white: 0.12, alpha: 0.55) }
+
+    /// 气泡文字色：主题色向黑色混合，保证浅色主题在白底上对得起文字。
+    public var inkColor: NSColor {
+        accent.blended(withFraction: 0.55, of: .black) ?? accent
+    }
 }
 
 public enum ThemeCatalog {

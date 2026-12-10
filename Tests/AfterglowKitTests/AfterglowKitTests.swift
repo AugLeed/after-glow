@@ -329,6 +329,200 @@ final class AfterglowKitTests: XCTestCase {
         XCTAssertTrue(PermissionDisplay.needsRestart(for: .denied))
         XCTAssertFalse(PermissionDisplay.needsRestart(for: .ready))
     }
+
+    // MARK: - v0.2 连续输入轨迹（状态机 / 坐标 / 锚点 / 1A 描边）
+
+    func testTrailSessionFeedStartedExtendedRestartedAndRepaused() {
+        var session = TrailSession()
+        let pause: TimeInterval = 2
+        let tolerance: CGFloat = 6
+        let first = CGRect(x: 100, y: 200, width: 0, height: 20)
+
+        XCTAssertEqual(
+            session.feed(rect: first, source: .selectedRangeBounds,
+                         now: 10, pause: pause, lineTolerance: tolerance),
+            .started
+        )
+        XCTAssertEqual(session.startPoint, CGPoint(x: 100, y: 220))
+
+        let sameLine = CGRect(x: 160, y: 200, width: 0, height: 20)
+        XCTAssertEqual(
+            session.feed(rect: sameLine, source: .selectedRangeBounds,
+                         now: 10.5, pause: pause, lineTolerance: tolerance),
+            .extended
+        )
+        XCTAssertEqual(session.startPoint, CGPoint(x: 100, y: 220))
+        XCTAssertEqual(session.endPoint, CGPoint(x: 160, y: 220))
+
+        // 换行：以当前行起点重新起段，不跨段拉伸。
+        let nextLine = CGRect(x: 300, y: 500, width: 0, height: 20)
+        XCTAssertEqual(
+            session.feed(rect: nextLine, source: .selectedRangeBounds,
+                         now: 10.8, pause: pause, lineTolerance: tolerance),
+            .restarted
+        )
+        XCTAssertEqual(session.startPoint, CGPoint(x: 300, y: 520))
+        XCTAssertEqual(session.endPoint, session.startPoint)
+
+        // 停手 2s 后再次键入：新起点。
+        let afterPause = CGRect(x: 400, y: 500, width: 0, height: 20)
+        XCTAssertEqual(
+            session.feed(rect: afterPause, source: .selectedRangeBounds,
+                         now: 13, pause: pause, lineTolerance: tolerance),
+            .started
+        )
+        XCTAssertEqual(session.startPoint, CGPoint(x: 400, y: 520))
+    }
+
+    func testTrailSessionAutoWrapRestartsWhenLineHeightExceedsTolerance() {
+        var session = TrailSession()
+        let rect = CGRect(x: 50, y: 300, width: 0, height: 20)
+        session.feed(rect: rect, source: .selectedRangeBounds,
+                     now: 1, pause: 2, lineTolerance: TrailGeometry.lineTolerance)
+        // 行高 20 → 容差 max(6, 12) = 12；自动换行位移 20 > 12，重新起段。
+        let wrapped = CGRect(x: 50, y: 320, width: 0, height: 20)
+        XCTAssertEqual(
+            session.feed(rect: wrapped, source: .selectedRangeBounds,
+                         now: 1.1, pause: 2, lineTolerance: TrailGeometry.lineTolerance),
+            .restarted
+        )
+    }
+
+    func testTrailSessionIsActiveBoundaryAndExpireIdempotent() {
+        var session = TrailSession()
+        session.feed(rect: CGRect(x: 0, y: 0, width: 0, height: 16),
+                     source: .selectedRangeBounds, now: 10, pause: 2, lineTolerance: 6)
+        XCTAssertTrue(session.isActive(at: 11.99, pause: 2))
+        XCTAssertFalse(session.isActive(at: 12, pause: 2))
+        XCTAssertFalse(session.expire(now: 11.99, pause: 2))
+        XCTAssertTrue(session.expire(now: 12, pause: 2))
+        XCTAssertFalse(session.expire(now: 12.1, pause: 2))
+        XCTAssertNil(session.startPoint)
+        XCTAssertNil(session.lastKeyAt)
+    }
+
+    func testTrailAnchorPreciseAndDegradedSources() {
+        let rect = CGRect(x: 10, y: 20, width: 30, height: 40)
+        XCTAssertEqual(
+            TrailGeometry.anchor(for: rect, source: .selectedRangeBounds),
+            CGPoint(x: 10, y: 60)
+        )
+        XCTAssertEqual(
+            TrailGeometry.anchor(for: rect, source: .focusedElementFrame),
+            CGPoint(x: 12, y: 58)
+        )
+        XCTAssertEqual(
+            TrailGeometry.anchor(for: rect, source: .ancestorFrame),
+            CGPoint(x: 12, y: 58)
+        )
+    }
+
+    func testAXToAppKitPointRectAndScreenSelectionOnFakeScreens() {
+        let main = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let secondary = CGRect(x: 1920, y: 0, width: 1920, height: 1080)
+        XCTAssertEqual(
+            TrailGeometry.appKitPoint(fromAX: CGPoint(x: 100, y: 200), screen: main),
+            CGPoint(x: 100, y: 880)
+        )
+        XCTAssertEqual(
+            TrailGeometry.appKitRect(fromAX: CGRect(x: 100, y: 200, width: 50, height: 20),
+                                     screen: main),
+            CGRect(x: 100, y: 860, width: 50, height: 20)
+        )
+        XCTAssertEqual(
+            TrailGeometry.screenFrame(
+                containingAX: CGPoint(x: 2000, y: 100),
+                screens: [main, secondary], fallback: main
+            ),
+            secondary
+        )
+    }
+
+    func testMousePanelFrameNeverFlipsMouseY() {
+        let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let size = TrailGeometry.mousePanelSize
+        let frame = TrailGeometry.mousePanelFrame(
+            point: CGPoint(x: 500, y: 400), screen: screen, size: size
+        )
+        XCTAssertEqual(frame.origin.x, 512)          // 鼠标右移 12pt
+        XCTAssertEqual(frame.origin.y, 400 - 14 - size.height) // 鼠标下方 14pt，不翻转
+        XCTAssertEqual(frame.size, size)
+    }
+
+    func testCappedEndPreservesHeadAndLocalCoordinatesStayInPanel() {
+        let capped = TrailGeometry.capTrailEnd(
+            start: CGPoint(x: 10, y: 100),
+            end: CGPoint(x: 400, y: 100),
+            maxLength: TrailGeometry.trailLengthLimit
+        )
+        XCTAssertEqual(capped.x, 330, accuracy: 0.001)
+        XCTAssertEqual(capped.x - 10, TrailGeometry.trailLengthLimit, accuracy: 0.001)
+
+        let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let geometry = TrailGeometry.panelGeometry(
+            start: CGPoint(x: 100, y: 200), end: CGPoint(x: 300, y: 200), in: screen
+        )
+        XCTAssertEqual(geometry.startLocal, CGPoint(x: 16, y: 14))
+        XCTAssertEqual(geometry.endLocal, CGPoint(x: 216, y: 14))
+        XCTAssertTrue(geometry.axFrame.contains(
+            CGPoint(x: geometry.axFrame.minX + geometry.startLocal.x,
+                    y: geometry.axFrame.minY + geometry.startLocal.y)
+        ))
+        XCTAssertTrue(geometry.axFrame.contains(
+            CGPoint(x: geometry.axFrame.minX + geometry.endLocal.x,
+                    y: geometry.axFrame.minY + geometry.endLocal.y)
+        ))
+        XCTAssertEqual(geometry.appKitFrame.size, geometry.axFrame.size)
+    }
+
+    func testReminderAnchorChoosesCaretOnlyWhenSessionActive() {
+        let caret = CGRect(x: 10, y: 20, width: 0, height: 18)
+        let mouse = CGPoint(x: 500, y: 400)
+        switch ReminderAnchorResolver.anchor(
+            sessionActive: true, caretRect: caret, mouse: mouse
+        ) {
+        case .caret(let rect): XCTAssertEqual(rect, caret)
+        default: XCTFail("有效会话 + 光标 rect 应贴光标")
+        }
+        switch ReminderAnchorResolver.anchor(
+            sessionActive: false, caretRect: caret, mouse: mouse
+        ) {
+        case .mouse(let point): XCTAssertEqual(point, mouse) // 原样透传，不做坐标翻转
+        default: XCTFail("无有效会话应贴鼠标")
+        }
+        switch ReminderAnchorResolver.anchor(
+            sessionActive: true, caretRect: nil, mouse: mouse
+        ) {
+        case .mouse(let point): XCTAssertEqual(point, mouse)
+        default: XCTFail("拿不到光标 rect 应贴鼠标")
+        }
+    }
+
+    func testThemeOutlineIsDarkAndBaseColorsUnchanged() {
+        let theme = ThemeCatalog.theme(for: .snowtrace)
+        let outline = theme.outlineColor.usingColorSpace(.deviceRGB)
+        let accent = theme.accent.usingColorSpace(.deviceRGB)
+        let ink = theme.inkColor.usingColorSpace(.deviceRGB)
+        XCTAssertNotNil(outline)
+        XCTAssertLessThan(outline?.brightnessComponent ?? 1, 0.3)
+        XCTAssertLessThan(ink?.brightnessComponent ?? 1, accent?.brightnessComponent ?? 0)
+
+        // 派生色不改变主题本体。
+        XCTAssertEqual(theme.primary, NSColor(calibratedRed: 0.86, green: 0.92, blue: 0.98, alpha: 1))
+        XCTAssertEqual(theme.accent, NSColor(calibratedRed: 0.98, green: 0.99, blue: 1.00, alpha: 1))
+    }
+
+    func testTrailPauseSettingDefaultsTwoSecondsAndPersists() {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("afterglow-trail-settings-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let settings = AppSettings(directory: temp)
+        XCTAssertEqual(settings.trailPauseSeconds, 2.0)
+        settings.trailPauseSeconds = 3.5
+        settings.flush()
+        XCTAssertEqual(AppSettings(directory: temp).trailPauseSeconds, 3.5)
+    }
 }
 
 private final class FakeCaretProvider: CaretProviding {

@@ -28,6 +28,8 @@ public final class AfterglowCoordinator {
     private var lastCaretSecure = false
     private var lastPreviewAcceptedAt: TimeInterval?
     private let previewDebounceInterval: TimeInterval = 0.2
+    /// 连续输入会话：轨迹起止锚点与 2s 生命周期，同时决定提醒气泡贴光标还是贴鼠标。
+    private var session = TrailSession()
 
     public init(settings: AppSettings) {
         self.settings = settings
@@ -167,6 +169,8 @@ public final class AfterglowCoordinator {
             self.activeObserver = nil
         }
         panel.orderOut(nil)
+        session.clear()
+        view.setTrail(start: nil, end: nil)
         started = false
     }
 
@@ -213,11 +217,26 @@ public final class AfterglowCoordinator {
             idleThreshold: settings.reminderIdleThresholdSeconds
         )
         guard !status.shouldHide, let rect = caret.rect else {
+            // 隐私隐藏 / 拿不到光标：连同轨迹会话一起清，绝不把轨迹留在密码框上。
+            session.clear()
+            view.setTrail(start: nil, end: nil)
             panel.orderOut(nil)
             return
         }
 
-        positionPanel(below: rect)
+        let now = Date.timeIntervalSinceReferenceDate
+        session.feed(
+            rect: rect,
+            source: caret.source,
+            now: now,
+            pause: settings.trailPauseSeconds,
+            lineTolerance: TrailGeometry.lineTolerance
+        )
+        if let start = session.startPoint, let end = session.endPoint {
+            let geometry = panel.place(spanningFrom: start, to: end)
+            view.setTrail(start: geometry.startLocal, end: geometry.endLocal)
+        }
+        view.setBubbleAnchor(TrailGeometry.caretBubbleAnchor)
         view.theme = ThemeCatalog.theme(for: settings.selectedTheme)
         view.barLength = CGFloat(settings.barLength)
         view.registerKey()
@@ -239,7 +258,29 @@ public final class AfterglowCoordinator {
             idleThreshold: settings.reminderIdleThresholdSeconds
         ) else { return }
 
-        if let rect = caret.rect { positionPanel(below: rect) }
+        // 2s 会话内算「正在键入」贴光标；否则贴鼠标。60s 抑制门控在上方，互不混用。
+        let anchor = ReminderAnchorResolver.anchor(
+            sessionActive: session.isActive(
+                at: Date.timeIntervalSinceReferenceDate,
+                pause: settings.trailPauseSeconds
+            ),
+            caretRect: caret.rect,
+            mouse: NSEvent.mouseLocation
+        )
+        switch anchor {
+        case .caret(let rect):
+            view.setBubbleAnchor(TrailGeometry.caretBubbleAnchor)
+            positionPanel(below: rect)
+        case .mouse(let point):
+            // 无键入时不显示轨迹；mouseLocation 已是 AppKit 坐标，place(belowMouse:) 不翻转。
+            view.setTrail(start: nil, end: nil)
+            view.setBubbleAnchor(TrailGeometry.mouseBubbleAnchor)
+            panel.place(
+                belowMouse: point,
+                viewportWidth: TrailGeometry.mousePanelSize.width,
+                viewportHeight: TrailGeometry.mousePanelSize.height
+            )
+        }
         view.showReminder(
             text: task.name,
             symbol: task.symbol,
@@ -271,6 +312,10 @@ public final class AfterglowCoordinator {
 
     private func renderTick() {
         let now = Date.timeIntervalSinceReferenceDate
+        // 轨迹 2s 生命周期独立于 3s 能量衰减；过期即清轨迹层，避免斜线/残留亮段。
+        if session.expire(now: now, pause: settings.trailPauseSeconds) {
+            view.setTrail(start: nil, end: nil)
+        }
         view.tick(now: now, idleSleepSeconds: settings.idleSleepSeconds)
         if view.isAnimating {
             view.needsDisplay = true
