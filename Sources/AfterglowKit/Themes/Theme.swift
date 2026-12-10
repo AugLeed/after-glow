@@ -54,6 +54,8 @@ public struct ThemeDefinition {
     public let driftSpeed: CGFloat
     /// v0.4 粒子下落重力（pt/s²）：数值越小飘得越慢，越大下沉越快。
     public let fallGravity: CGFloat
+    /// v0.6 粒子初速（pt/s）：保证从下划线向下落，不再向上飞。
+    public let fallSpeed: CGFloat
     public let style: ParticleStyle
 
     public enum ParticleStyle: String {
@@ -75,6 +77,7 @@ public struct ThemeDefinition {
         particleLifetime: TimeInterval,
         driftSpeed: CGFloat,
         fallGravity: CGFloat,
+        fallSpeed: CGFloat,
         style: ParticleStyle
     ) {
         self.id = id
@@ -87,6 +90,7 @@ public struct ThemeDefinition {
         self.particleLifetime = particleLifetime
         self.driftSpeed = driftSpeed
         self.fallGravity = fallGravity
+        self.fallSpeed = fallSpeed
         self.style = style
     }
 
@@ -98,6 +102,23 @@ public struct ThemeDefinition {
     /// 气泡文字色：主题色向黑色混合，保证浅色主题在白底上对得起文字。
     public var inkColor: NSColor {
         accent.blended(withFraction: 0.55, of: .black) ?? accent
+    }
+
+    // MARK: - v0.6 固定高对比胶囊（五套主题共用，不采样背景、不新增权限）
+
+    /// 深蓝灰填充 #1C2230 @0.92。
+    public var bubbleFill: NSColor {
+        NSColor(calibratedRed: 0.110, green: 0.133, blue: 0.188, alpha: 0.92)
+    }
+
+    /// 中灰蓝描边 #64748B @0.45，给深底场景留一圈可辨边界。
+    public var bubbleStroke: NSColor {
+        NSColor(calibratedRed: 0.392, green: 0.455, blue: 0.545, alpha: 0.45)
+    }
+
+    /// 近白文字 #F5F8FC @0.96。
+    public var bubbleText: NSColor {
+        NSColor(calibratedRed: 0.961, green: 0.973, blue: 0.988, alpha: 0.96)
     }
 }
 
@@ -111,7 +132,7 @@ public enum ThemeCatalog {
             accent: NSColor(calibratedRed: 0.99, green: 0.86, blue: 0.89, alpha: 1),
             glow: NSColor(calibratedRed: 1.00, green: 0.80, blue: 0.86, alpha: 1),
             barOpacity: 0.42, particleCount: 8, particleSize: 4.2,
-            particleLifetime: 1.25, driftSpeed: 10, fallGravity: 28, style: .petals
+            particleLifetime: 1.25, driftSpeed: 10, fallGravity: 28, fallSpeed: 10, style: .petals
         ),
         ThemeDefinition(
             id: .koi,
@@ -119,7 +140,7 @@ public enum ThemeCatalog {
             accent: NSColor(calibratedRed: 0.99, green: 0.83, blue: 0.46, alpha: 1),
             glow: NSColor(calibratedRed: 1.00, green: 0.76, blue: 0.36, alpha: 1),
             barOpacity: 0.38, particleCount: 5, particleSize: 5.0,
-            particleLifetime: 1.0, driftSpeed: 8, fallGravity: 40, style: .koi
+            particleLifetime: 1.0, driftSpeed: 8, fallGravity: 40, fallSpeed: 14, style: .koi
         ),
         ThemeDefinition(
             id: .vine,
@@ -127,7 +148,7 @@ public enum ThemeCatalog {
             accent: NSColor(calibratedRed: 0.70, green: 0.85, blue: 0.62, alpha: 1),
             glow: NSColor(calibratedRed: 0.62, green: 0.82, blue: 0.58, alpha: 1),
             barOpacity: 0.34, particleCount: 6, particleSize: 3.2,
-            particleLifetime: 1.4, driftSpeed: 4, fallGravity: 22, style: .vine
+            particleLifetime: 1.4, driftSpeed: 4, fallGravity: 22, fallSpeed: 8, style: .vine
         ),
         ThemeDefinition(
             id: .firefly,
@@ -135,7 +156,7 @@ public enum ThemeCatalog {
             accent: NSColor(calibratedRed: 1.00, green: 0.92, blue: 0.64, alpha: 1),
             glow: NSColor(calibratedRed: 1.00, green: 0.84, blue: 0.40, alpha: 1),
             barOpacity: 0.40, particleCount: 8, particleSize: 2.8,
-            particleLifetime: 1.3, driftSpeed: 6, fallGravity: 30, style: .firefly
+            particleLifetime: 1.3, driftSpeed: 6, fallGravity: 30, fallSpeed: 9, style: .firefly
         ),
         ThemeDefinition(
             id: .snowtrace,
@@ -143,7 +164,7 @@ public enum ThemeCatalog {
             accent: NSColor(calibratedRed: 0.98, green: 0.99, blue: 1.00, alpha: 1),
             glow: NSColor(calibratedRed: 0.90, green: 0.95, blue: 1.00, alpha: 1),
             barOpacity: 0.30, particleCount: 9, particleSize: 2.4,
-            particleLifetime: 1.1, driftSpeed: 8, fallGravity: 34, style: .snow
+            particleLifetime: 1.1, driftSpeed: 8, fallGravity: 34, fallSpeed: 12, style: .snow
         ),
     ]
 

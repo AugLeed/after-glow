@@ -9,25 +9,35 @@ public enum TrailGeometry {
     public static let lineHeightRatio: CGFloat = 0.6
     public static let trailLineWidth: CGFloat = 2           // 轨迹线宽
     public static let trailLengthLimit: CGFloat = 320       // 单行轨迹长度上限（截尾保头部）
-    /// 轨迹画在 caret rect 下缘再往下一点，绝不覆盖输入行。
+    /// 轨迹画在 caret rect 下缘再往下 3pt：这才是下划线，不是上划线。
     public static let caretLineGap: CGFloat = 3
     /// 拿不到 AX 几何时鼠标兜底 caret 的假想行高（只用于几何，不读内容）。
     public static let caretFallbackHeight: CGFloat = 18
     public static let mouseOffsetX: CGFloat = 12            // 气泡相对鼠标右移
     public static let mouseOffsetY: CGFloat = 14            // 气泡相对鼠标下移
 
-    // 面板内边距与上限
+    // v0.6 下划线坐标系：面板顶边 = caret 行下边缘；view.isFlipped=true，y 向下增大。
+    // 锚点（caret 下缘 +3pt）的局部 y 就是 0 —— 绝不在 baseY-12 画上划线。
+    public static let underlineY: CGFloat = 0
+    public static let barHeight: CGFloat = 2.4
+    public static let barCorner: CGFloat = 1.2
+    /// 下划线以下、专供粒子下落的带（vy 恒正）。
+    public static let fallLaneHeight: CGFloat = 30
+    public static let bubbleGap: CGFloat = 2
+    public static let bubbleHeight: CGFloat = 18
+
+    // 面板内边距与上限：顶部不再留白，全部空间留给下落带与最多 5 个气泡。
     public static let panelInsetX: CGFloat = 16
-    public static let panelInsetTop: CGFloat = 14
-    public static let panelInsetBottom: CGFloat = 40
-    /// v0.4 粒子下落带高度（从轨迹线往下）：粒子只在此带内下落，触底前消散。
-    public static let particleBandBottom: CGFloat = 34
+    public static let panelInsetTop: CGFloat = 0
+    public static let panelInsetBottom: CGFloat = 140
+    public static let particleBandBottom: CGFloat = fallLaneHeight
     public static let panelMaxWidth: CGFloat = 1200
-    public static let panelMaxHeight: CGFloat = 200
-    public static let mousePanelSize = CGSize(width: 260, height: 40)
+    public static let panelMaxHeight: CGFloat = 240
+    public static let panelHeight: CGFloat = 140
+    public static let mousePanelSize = CGSize(width: 260, height: panelHeight)
 
     // 气泡在面板（isFlipped = true，左上原点）内的局部锚点
-    public static let caretBubbleAnchor = CGPoint(x: 4, y: 38)
+    public static let caretBubbleAnchor = CGPoint(x: 4, y: 36)
     public static let mouseBubbleAnchor = CGPoint(x: 4, y: 4)
 
     public struct PanelGeometry {
@@ -149,7 +159,8 @@ public enum TrailGeometry {
     public static func clampPoint(_ point: CGPoint, in frame: CGRect) -> CGPoint {
         CGPoint(
             x: clamp(point.x, min: frame.minX + 1, max: frame.maxX - 1),
-            y: clamp(point.y, min: frame.minY + 1, max: frame.maxY - 1)
+            // v0.6：下划线锚点恰在面板顶边（局部 y=0），不能再被 +1 内缩推下去。
+        y: clamp(point.y, min: frame.minY, max: frame.maxY - 1)
         )
     }
 
@@ -197,7 +208,8 @@ public enum TrailGeometry {
     public static func panelGeometry(start: CGPoint, end: CGPoint, in screen: CGRect) -> PanelGeometry {
         var minX = min(start.x, end.x) - panelInsetX
         var maxX = max(start.x, end.x) + panelInsetX
-        var minY = min(start.y, end.y) - panelInsetTop
+        // 面板顶边就是 caret 下缘 +3pt 的轨迹锚点；局部 y=0 即下划线。
+        var minY = min(start.y, end.y)
         var maxY = max(start.y, end.y) + panelInsetBottom
 
         // 超出上限时保头部（起点一侧），截尾部。
@@ -256,6 +268,16 @@ public enum TrailGeometry {
             end: capTrailEnd(start: start, end: end, maxLength: trailLengthLimit),
             in: screen
         )
+    }
+
+    /// 粒子初速度：vy 必须为正（flipped 视图正方向朝下），重力逐帧累加。
+    public static func fallVelocity(theme: ThemeDefinition) -> (vx: CGFloat, vy: CGFloat) {
+        let vx: CGFloat
+        switch theme.style {
+        case .koi, .snow: vx = theme.driftSpeed * 0.35
+        default: vx = CGFloat.random(in: -0.5...0.5) * theme.driftSpeed
+        }
+        return (vx, max(6, theme.fallSpeed))
     }
 }
 

@@ -163,8 +163,20 @@ public struct SettingsView: View {
     private var reminderTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                sectionTitle("定时提醒", subtitle: "浅浅一挥而过，2–3 秒自散，不弹窗不抢焦点")
+                sectionTitle("定时提醒", subtitle: "浅浅一挥而过，不弹窗不抢焦点")
                 Toggle("启用提醒", isOn: $settings.reminderMasterEnabled)
+                sliderRow(
+                    title: "气泡展示时长",
+                    value: Binding(
+                        get: { settings.bubbleDurationSeconds },
+                        set: { settings.bubbleDurationSeconds = $0 }
+                    ),
+                    range: 2...6,
+                    step: 0.5,
+                    format: { String(format: "%.1f 秒", $0) }
+                )
+                Text("同时最多 5 个气泡排队；前面的消失后后面的自动补齐。")
+                    .font(.caption).foregroundColor(.secondary)
 
                 // 值式 ForEach + 按 id 的逐行绑定：不再用 $settings.reminders 的下标绑定，
                 // 避免迭代中修改数组导致绑定失效 / SwiftUI 重入崩溃。
@@ -329,6 +341,7 @@ public struct SettingsView: View {
         title: String,
         value: Binding<Double>,
         range: ClosedRange<Double>,
+        step: Double? = nil,
         format: @escaping (Double) -> String
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -339,7 +352,11 @@ public struct SettingsView: View {
                     .foregroundColor(.secondary)
                     .font(.caption)
             }
-            Slider(value: value, in: range)
+            if let step {
+                Slider(value: value, in: range, step: step)
+            } else {
+                Slider(value: value, in: range)
+            }
         }
     }
 

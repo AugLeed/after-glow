@@ -7,7 +7,9 @@ import AppKit
 public final class OverlayPanel: NSPanel {
     public init() {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 260, height: 72),
+            contentRect: NSRect(
+                x: 0, y: 0, width: 260, height: TrailGeometry.panelHeight
+            ),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false

@@ -34,18 +34,18 @@ public final class AfterglowCoordinator {
     /// 连续输入会话：轨迹起止锚点与 2s 生命周期，同时决定提醒气泡贴光标还是贴鼠标。
     private var session = TrailSession()
 
-    /// v0.4 提醒气泡会话：唯一状态源；renderTick 是 panel 位置的唯一写入点。
+    /// v0.6 气泡队列：view 持有队列状态；这里只跟踪队首的跟随（panel 位置唯一写入点）。
     private enum BubbleAnchorKind { case caret, mouse }
-    private struct ActiveBubble {
+    private struct BubbleFollowState {
+        var id: UUID
         var anchor: BubbleAnchorKind
-        let startedAt: TimeInterval
-        let duration: TimeInterval
         var lastTarget: CGPoint   // AppKit 全局坐标下的 panel 原点（左下原点）
         var lastApplyAt: TimeInterval
         var isFirstFrame: Bool
         var caretMissSince: TimeInterval?
     }
-    private var activeBubble: ActiveBubble?
+    private var bubbleFollow: BubbleFollowState?
+    private var bubbleAnchors: [UUID: BubbleAnchorKind] = [:]
 
     private var fallbackScreenFrame: CGRect {
         NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
@@ -190,7 +190,9 @@ public final class AfterglowCoordinator {
         }
         panel.orderOut(nil)
         session.clear()
-        activeBubble = nil
+        bubbleFollow = nil
+        bubbleAnchors.removeAll()
+        view.clearReminders()
         view.clearTrailImmediately()
         started = false
     }
@@ -248,9 +250,12 @@ public final class AfterglowCoordinator {
             idleThreshold: settings.reminderIdleThresholdSeconds
         )
         guard !status.shouldHide, let rect = caret.rect else {
-            // 隐私隐藏 / 拿不到光标：立即清轨迹，绝不把轨迹留在密码框上。
+            // 隐私隐藏 / 拿不到光标：立即清轨迹与气泡，绝不把内容留在密码框上。
             session.clear()
             view.clearTrailImmediately()
+            view.clearReminders()
+            bubbleFollow = nil
+            bubbleAnchors.removeAll()
             panel.orderOut(nil)
             return
         }
@@ -263,7 +268,7 @@ public final class AfterglowCoordinator {
             pause: settings.trailPauseSeconds,
             lineTolerance: TrailGeometry.lineTolerance
         )
-        let bubbleAlive = activeBubble.map { now < $0.startedAt + $0.duration } ?? false
+        let bubbleAlive = !view.bubbleQueue.items.isEmpty
         if let start = session.startPoint, let end = session.endPoint {
             let geometry: TrailGeometry.PanelGeometry
             if bubbleAlive {
@@ -340,18 +345,25 @@ public final class AfterglowCoordinator {
                 screens: NSScreen.screens.map(\.frame), fallback: fallbackScreenFrame
             )
         }
-        // 唯一状态源；panel.place 留给 renderTick 首帧，避免出现第二处写入点。
-        let duration = task.durationSeconds
-        activeBubble = ActiveBubble(
-            anchor: kind, startedAt: now, duration: duration,
-            lastTarget: target, lastApplyAt: now, isFirstFrame: true, caretMissSince: nil
-        )
+        // v0.6：时长统一走全局滑块（2–6s），per-task durationSeconds 暂不参与。
+        let duration = effectiveDuration(global: settings.bubbleDurationSeconds)
         view.showReminder(
+            taskID: task.id,
             text: task.name,
             symbol: task.symbol,
             duration: duration,
             now: now
         )
+        guard let item = view.bubbleQueue.items.last else { return }
+        bubbleAnchors[item.id] = kind
+        // 只有新气泡成为队首时才重置跟随状态；后续槽位沿用队首的 panel 跟随。
+        if view.bubbleQueue.items.count == 1 {
+            bubbleFollow = BubbleFollowState(
+                id: item.id, anchor: kind,
+                lastTarget: target, lastApplyAt: now,
+                isFirstFrame: true, caretMissSince: nil
+            )
+        }
         if task.playsSound { sounds.play(.chime) }
         panel.orderFrontRegardless()
         startRenderLoop()
@@ -359,9 +371,9 @@ public final class AfterglowCoordinator {
 
     /// 气泡存活期间的当前目标位置（AppKit 全局坐标，左下原点）。
     /// caret 一路实时重取会话光标 rect；mouse 一路用 NSEvent.mouseLocation，绝不翻 Y。
-    private func bubbleTarget(for bubble: ActiveBubble, now: TimeInterval) -> CGPoint? {
+    private func bubbleTarget(for kind: BubbleAnchorKind, now: TimeInterval) -> CGPoint? {
         let size = panel.frame.size
-        switch bubble.anchor {
+        switch kind {
         case .mouse:
             return BubbleFollow.mousePanelOrigin(
                 point: NSEvent.mouseLocation,
@@ -379,47 +391,59 @@ public final class AfterglowCoordinator {
         }
     }
 
-    /// renderTick 中唯一写 panel 位置的地方：首帧直接落位，之后 30fps 限频 + 1.5pt 死区 + τ≈70ms 平滑。
+    /// renderTick 中唯一写 panel 位置的地方：只跟随队首，槽位 1–4 在 view 内相对锚点错开。
     private func followBubble(now: TimeInterval) {
-        guard var bubble = activeBubble else { return }
-        guard now < bubble.startedAt + bubble.duration else {
-            activeBubble = nil      // 消失即停跟随，位置交还轨迹层
+        guard let head = view.bubbleQueue.items.first else {
+            bubbleFollow = nil
             return
         }
-        guard BubbleFollow.shouldAdvance(now: now, lastApplyAt: bubble.lastApplyAt) else { return }
-        let dt = max(0, min(0.1, now - bubble.lastApplyAt))
+        if bubbleFollow?.id != head.id {
+            // 新队首顶上：沿用 v0.4 跟随，但重置平滑历史，避免从上一个气泡位置闪跳。
+            bubbleFollow = BubbleFollowState(
+                id: head.id,
+                anchor: bubbleAnchors[head.id] ?? .mouse,
+                lastTarget: .zero,
+                lastApplyAt: now,
+                isFirstFrame: true,
+                caretMissSince: nil
+            )
+        }
+        guard var follow = bubbleFollow else { return }
+        guard BubbleFollow.shouldAdvance(now: now, lastApplyAt: follow.lastApplyAt) else { return }
+        let dt = max(0, min(0.1, now - follow.lastApplyAt))
 
-        var target = bubbleTarget(for: bubble, now: now)
-        if bubble.anchor == .caret {
+        var target = bubbleTarget(for: follow.anchor, now: now)
+        if follow.anchor == .caret {
             if target == nil {
-                if let missed = bubble.caretMissSince, now - missed > 0.5 {
+                if let missed = follow.caretMissSince, now - missed > 0.5 {
                     // 连续 >0.5s 取不到光标：降级鼠标跟随，不闪跳。
-                    bubble.anchor = .mouse
-                    bubble.isFirstFrame = true
-                    bubble.caretMissSince = nil
+                    follow.anchor = .mouse
+                    bubbleAnchors[head.id] = .mouse
+                    follow.isFirstFrame = true
+                    follow.caretMissSince = nil
                     view.setBubbleAnchor(TrailGeometry.mouseBubbleAnchor)
-                    target = bubbleTarget(for: bubble, now: now)
-                } else if bubble.caretMissSince == nil {
-                    bubble.caretMissSince = now
+                    target = bubbleTarget(for: follow.anchor, now: now)
+                } else if follow.caretMissSince == nil {
+                    follow.caretMissSince = now
                 }
             } else {
-                bubble.caretMissSince = nil
+                follow.caretMissSince = nil
             }
         }
 
         if let resolved = target {
-            if bubble.isFirstFrame {
+            if follow.isFirstFrame {
                 panel.place(at: resolved)
-                bubble.lastTarget = resolved
-                bubble.isFirstFrame = false
-            } else if BubbleFollow.shouldMove(from: bubble.lastTarget, toward: resolved) {
-                let next = BubbleFollow.smoothed(from: bubble.lastTarget, toward: resolved, dt: dt)
+                follow.lastTarget = resolved
+                follow.isFirstFrame = false
+            } else if BubbleFollow.shouldMove(from: follow.lastTarget, toward: resolved) {
+                let next = BubbleFollow.smoothed(from: follow.lastTarget, toward: resolved, dt: dt)
                 panel.place(at: next)
-                bubble.lastTarget = next
+                follow.lastTarget = next
             }
         }
-        bubble.lastApplyAt = now
-        activeBubble = bubble
+        follow.lastApplyAt = now
+        bubbleFollow = follow
     }
 
     // MARK: - 渲染循环（空闲即停）
@@ -435,13 +459,13 @@ public final class AfterglowCoordinator {
 
     private func renderTick() {
         let now = Date.timeIntervalSinceReferenceDate
-        // 气泡跟随先跑：此时还能用到尚未过期的会话光标 rect；也是 panel 位置唯一写入点。
+        // 先推进队列（到期/移除/补齐），再让 panel 跟随新的队首。
+        view.tick(now: now, idleSleepSeconds: settings.idleSleepSeconds)
         followBubble(now: now)
         // 轨迹 2s 生命周期独立于 3s 能量衰减；过期即清轨迹层，避免斜线/残留亮段。
         if session.expire(now: now, pause: settings.trailPauseSeconds) {
             view.setTrail(start: nil, end: nil)
         }
-        view.tick(now: now, idleSleepSeconds: settings.idleSleepSeconds)
         if view.isAnimating {
             view.needsDisplay = true
         } else {

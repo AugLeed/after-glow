@@ -16,11 +16,14 @@ private struct SettingsSnapshot: Codable {
     var sensitiveBundleIDs: [String] = Array(PrivacyGuard.defaultSensitiveBundles)
     var reminderIdleThresholdSeconds: Double = 60
     var trailPauseSeconds: Double = 2.0
+    /// v0.6 气泡展示时长（秒）：旧文件缺字段时为 5.0，读后统一 clamp 到 [2,6]。
+    var bubbleDurationSeconds: Double = 5.0
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, isEnabled, selectedTheme, selectedSound, volume, isMuted
         case idleSleepSeconds, barLength, reminderMasterEnabled, reminders
         case sensitiveBundleIDs, reminderIdleThresholdSeconds, trailPauseSeconds
+        case bubbleDurationSeconds
     }
 
     init(
@@ -36,7 +39,8 @@ private struct SettingsSnapshot: Codable {
         reminders: [ReminderTask] = ReminderTask.defaults,
         sensitiveBundleIDs: [String] = Array(PrivacyGuard.defaultSensitiveBundles),
         reminderIdleThresholdSeconds: Double = 60,
-        trailPauseSeconds: Double = 2.0
+        trailPauseSeconds: Double = 2.0,
+        bubbleDurationSeconds: Double = 5.0
     ) {
         self.schemaVersion = schemaVersion
         self.isEnabled = isEnabled
@@ -51,6 +55,7 @@ private struct SettingsSnapshot: Codable {
         self.sensitiveBundleIDs = sensitiveBundleIDs
         self.reminderIdleThresholdSeconds = reminderIdleThresholdSeconds
         self.trailPauseSeconds = trailPauseSeconds
+        self.bubbleDurationSeconds = effectiveDuration(global: bubbleDurationSeconds)
     }
 
     /// 旧文件缺字段（含 schemaVersion）一律用默认值补齐，保证 v0.3 设置不被整体丢弃。
@@ -70,6 +75,9 @@ private struct SettingsSnapshot: Codable {
             ?? Array(PrivacyGuard.defaultSensitiveBundles)
         reminderIdleThresholdSeconds = try c.decodeIfPresent(Double.self, forKey: .reminderIdleThresholdSeconds) ?? 60
         trailPauseSeconds = try c.decodeIfPresent(Double.self, forKey: .trailPauseSeconds) ?? 2.0
+        bubbleDurationSeconds = effectiveDuration(
+            global: try c.decodeIfPresent(Double.self, forKey: .bubbleDurationSeconds) ?? 5.0
+        )
     }
 }
 
@@ -111,6 +119,13 @@ public final class AppSettings: ObservableObject {
     /// 连续输入轨迹会话阈值（2s）：同时用于「提醒触发时是否在键入」，与 60s 抑制阈值独立。
     @Published public var trailPauseSeconds: Double {
         didSet { persist() }
+    }
+    /// v0.6 全局气泡时长（2–6s），越界值写回时 clamp。
+    @Published public var bubbleDurationSeconds: Double {
+        didSet {
+            bubbleDurationSeconds = min(6, max(2, bubbleDurationSeconds))
+            persist()
+        }
     }
 
     /// 本次启动迁移了多少条旧默认 2.6s 提醒；仅内存计数，schema 版本负责“只跑一次”。
@@ -168,6 +183,7 @@ public final class AppSettings: ObservableObject {
         self.sensitiveBundleIDs = snapshot.sensitiveBundleIDs
         self.reminderIdleThresholdSeconds = snapshot.reminderIdleThresholdSeconds
         self.trailPauseSeconds = snapshot.trailPauseSeconds
+        self.bubbleDurationSeconds = snapshot.bubbleDurationSeconds
         self.isLoading = false
         if migratedLegacyVolume || migratedSchema { persist() }
     }
@@ -244,7 +260,8 @@ public final class AppSettings: ObservableObject {
             reminders: reminders,
             sensitiveBundleIDs: sensitiveBundleIDs,
             reminderIdleThresholdSeconds: reminderIdleThresholdSeconds,
-            trailPauseSeconds: trailPauseSeconds
+            trailPauseSeconds: trailPauseSeconds,
+            bubbleDurationSeconds: bubbleDurationSeconds
         )
     }
 }

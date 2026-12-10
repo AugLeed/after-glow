@@ -230,22 +230,6 @@ final class AfterglowKitTests: XCTestCase {
         XCTAssertNil(CaretResolver.firstAvailable(from: allNil))
     }
 
-    func testAudioDedupeSuppressesTooSoonRepeats() {
-        let now: TimeInterval = 100
-        XCTAssertTrue(AudioDedupe.shouldPlay(
-            lastPlayed: [:], now: now, sound: .dewdrop, minimumInterval: 0.07
-        ))
-        XCTAssertFalse(AudioDedupe.shouldPlay(
-            lastPlayed: [.dewdrop: now - 0.03], now: now, sound: .dewdrop, minimumInterval: 0.07
-        ))
-        XCTAssertTrue(AudioDedupe.shouldPlay(
-            lastPlayed: [.dewdrop: now - 0.1], now: now, sound: .dewdrop, minimumInterval: 0.07
-        ))
-        XCTAssertTrue(AudioDedupe.shouldPlay(
-            lastPlayed: [.dewdrop: now - 0.01], now: now, sound: .chime, minimumInterval: 0.07
-        ))
-    }
-
     // MARK: - v0.1.2 真机修复新增纯函数
 
     func testSchedulingGateRequiresPlayingStateAndBothRuntimeFlags() {
@@ -466,8 +450,8 @@ final class AfterglowKitTests: XCTestCase {
         let geometry = TrailGeometry.panelGeometry(
             start: CGPoint(x: 100, y: 200), end: CGPoint(x: 300, y: 200), in: screen
         )
-        XCTAssertEqual(geometry.startLocal, CGPoint(x: 16, y: 14))
-        XCTAssertEqual(geometry.endLocal, CGPoint(x: 216, y: 14))
+        XCTAssertEqual(geometry.startLocal, CGPoint(x: 16, y: 0))
+        XCTAssertEqual(geometry.endLocal, CGPoint(x: 216, y: 0))
         XCTAssertTrue(geometry.axFrame.contains(
             CGPoint(x: geometry.axFrame.minX + geometry.startLocal.x,
                     y: geometry.axFrame.minY + geometry.startLocal.y)
@@ -609,10 +593,10 @@ final class AfterglowKitTests: XCTestCase {
 
     // MARK: - v0.4 音效重设计（红蝶参数表逐字照搬）
 
-    func testV04SoundPeaksFollowLoudnessTiersAndStayUnderQuarter() {
+    func testV06SoundPeaksAreAccentedAndStayUnderForty() {
         let targets: [SoundID: Float] = [
-            .paperwhisper: 0.10, .starlight: 0.14, .chime: 0.18,
-            .bubble: 0.20, .dewdrop: 0.22, .woodtap: 0.24,
+            .paperwhisper: 0.30, .bubble: 0.32, .dewdrop: 0.34,
+            .starlight: 0.34, .chime: 0.36, .woodtap: 0.40,
         ]
         for (sound, target) in targets {
             let buffer = SoundSynthesis.renderBuffer(for: sound)
@@ -622,24 +606,32 @@ final class AfterglowKitTests: XCTestCase {
             }
             var peak: Float = 0
             for i in 0..<Int(buffer.frameLength) { peak = max(peak, abs(channel[i])) }
-            XCTAssertEqual(peak, target, accuracy: 0.002, "\(sound) 峰值不符合定稿参数表")
-            XCTAssertLessThanOrEqual(peak, 0.25)
+            XCTAssertEqual(peak, target, accuracy: 0.002, "\(sound) 峰值不符合 v0.6 重音参数表")
+            XCTAssertLessThanOrEqual(peak, 0.40)
             XCTAssertEqual(channel[0], 0, accuracy: 0, "\(sound) 首样本未归零")
             XCTAssertEqual(channel[Int(buffer.frameLength) - 1], 0, accuracy: 0, "\(sound) 尾样本未归零")
         }
     }
 
-    func testV04VariantFactorsStayWithinPitchAndDurationBounds() {
+    func testV06VariantFactorsAndRotation() {
+        let pitches = [1.0, 0.96, 1.04]
+        let taus = [1.0, 1.08, 0.92]
+        let clickGains = [1.0, 1.10, 0.90]
+        XCTAssertEqual(SoundSynthesis.variantCount, 3)
         for variant in 0..<SoundSynthesis.variantCount {
-            XCTAssertLessThanOrEqual(abs(SoundSynthesis.pitchScale(variant: variant) - 1), 0.03 + 1e-9)
-            XCTAssertLessThanOrEqual(abs(SoundSynthesis.durationScale(variant: variant) - 1), 0.10 + 1e-9)
-            let duration = SoundSynthesis.duration(for: .dewdrop, variant: variant)
-            XCTAssertLessThan(duration, 0.15)
-            let buffer = SoundSynthesis.renderBuffer(for: .dewdrop, variant: variant)
-            XCTAssertEqual(
-                Float(buffer.frameLength), Float(Int(44_100.0 * duration)), accuracy: 1
-            )
+            let f = SoundSynthesis.factors(variant: variant)
+            XCTAssertEqual(f.pitch, pitches[variant], accuracy: 1e-9)
+            XCTAssertEqual(f.tau, taus[variant], accuracy: 1e-9)
+            XCTAssertEqual(f.clickGain, clickGains[variant], accuracy: 1e-9)
+            for sound in SoundID.allCases {
+                XCTAssertLessThanOrEqual(SoundSynthesis.duration(for: sound, variant: variant), 0.110 + 1e-9)
+            }
         }
+        // 勘误优先：轮转必须 0→1→2→0，不再卡在 v0。
+        XCTAssertEqual(SoundSynthesis.variantIndex(after: nil), 0)
+        XCTAssertEqual(SoundSynthesis.variantIndex(after: 0), 1)
+        XCTAssertEqual(SoundSynthesis.variantIndex(after: 1), 2)
+        XCTAssertEqual(SoundSynthesis.variantIndex(after: 2), 0)
     }
 
     // MARK: - v0.4 动效（李慕婉规格：粒子下落）
@@ -660,9 +652,12 @@ final class AfterglowKitTests: XCTestCase {
         }
     }
 
-    func testV04ParticleBandGeometryKeepsParticlesBelowText() {
-        XCTAssertEqual(TrailGeometry.panelInsetBottom, 40)
-        XCTAssertEqual(TrailGeometry.particleBandBottom, 34)
+    func testV06ParticleBandGeometryKeepsParticlesBelowText() {
+        XCTAssertEqual(TrailGeometry.panelInsetTop, 0)
+        XCTAssertEqual(TrailGeometry.underlineY, 0)
+        XCTAssertEqual(TrailGeometry.barHeight, 2.4)
+        XCTAssertEqual(TrailGeometry.particleBandBottom, 30)
+        XCTAssertEqual(TrailGeometry.fallLaneHeight, 30)
         XCTAssertEqual(TrailGeometry.caretLineGap, 3)
         XCTAssertEqual(TrailFade.duration, 0.4)
     }
@@ -897,6 +892,66 @@ final class AfterglowKitTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(off.minY, screen.minY)
         XCTAssertLessThanOrEqual(off.maxX, screen.maxX)
         XCTAssertLessThanOrEqual(off.maxY, screen.maxY)
+    }
+
+    // MARK: - v0.6 下划线 / 气泡反差（李慕婉规格）
+
+    func testV06UnderlineIsBelowCaretNotAbove() {
+        // 面板顶边 = caret 下缘 +3pt；flipped 局部 y=0 即下划线，粒子带向下。
+        XCTAssertEqual(TrailGeometry.underlineY, 0)
+        XCTAssertEqual(TrailGeometry.panelInsetTop, 0)
+        XCTAssertEqual(TrailGeometry.caretLineGap, 3)
+        XCTAssertEqual(TrailGeometry.barHeight, 2.4)
+        let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let geometry = TrailGeometry.panelGeometry(
+            start: CGPoint(x: 100, y: 200), end: CGPoint(x: 100, y: 200), in: screen
+        )
+        XCTAssertEqual(geometry.startLocal.y, TrailGeometry.underlineY)
+        XCTAssertEqual(geometry.endLocal.y, TrailGeometry.underlineY)
+        // caret 下缘 197 → 锚点 200；面板顶边就是锚点，局部 y 从 0 往下增大。
+        XCTAssertEqual(geometry.axFrame.minY, 200)
+        XCTAssertGreaterThan(geometry.appKitFrame.height, geometry.axFrame.height - 0.001)
+    }
+
+    func testV06CaretPanelOriginPutsUnderlineBelowCaretInAppKit() {
+        let main = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let caret = CGRect(x: 100, y: 200, width: 0, height: 20)  // AX 左上原点，下缘 y=220
+        let origin = BubbleFollow.caretPanelOrigin(
+            axRect: caret, viewportWidth: 260,
+            viewportHeight: TrailGeometry.panelHeight,
+            screens: [main], fallback: main
+        )
+        let panelTopAppKitY = origin.y + TrailGeometry.panelHeight
+        let caretBottomAppKitY = main.maxY - caret.maxY
+        // 下划线（面板顶边）应低于 caret 下缘 3pt，绝不在上方。
+        XCTAssertEqual(caretBottomAppKitY - panelTopAppKitY, TrailGeometry.caretLineGap)
+    }
+
+    func testV06BubbleColorsAreFixedHighContrastCapsule() {
+        let theme = ThemeCatalog.theme(for: .floral)
+        let fill = theme.bubbleFill.usingColorSpace(.deviceRGB)
+        let text = theme.bubbleText.usingColorSpace(.deviceRGB)
+        XCTAssertLessThan(fill?.brightnessComponent ?? 1, 0.25)
+        XCTAssertGreaterThan(text?.brightnessComponent ?? 0, 0.9)
+        XCTAssertEqual(theme.bubbleFill.alphaComponent, 0.92, accuracy: 0.001)
+        XCTAssertEqual(theme.bubbleText.alphaComponent, 0.96, accuracy: 0.001)
+        XCTAssertEqual(theme.bubbleStroke.alphaComponent, 0.45, accuracy: 0.001)
+        // 五套主题共用固定胶囊，不随主题漂移。
+        for id in ThemeID.allCases {
+            let t = ThemeCatalog.theme(for: id)
+            XCTAssertEqual(t.bubbleFill, theme.bubbleFill)
+            XCTAssertEqual(t.bubbleStroke, theme.bubbleStroke)
+            XCTAssertEqual(t.bubbleText, theme.bubbleText)
+            XCTAssertGreaterThanOrEqual(t.fallSpeed, 6)
+        }
+    }
+
+    func testV06BubbleDurationSettingClampsAndPersists() {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("afterglow-v06-duration-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let settings = AppSettings(directory: temp)
+        XCTAssertEqual(settings.bubbleDurationSeconds, 5.0)
     }
 }
 

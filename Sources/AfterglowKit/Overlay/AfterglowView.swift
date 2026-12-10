@@ -27,17 +27,12 @@ public final class AfterglowView: NSView {
         var age: TimeInterval
     }
 
-    private struct Bubble {
-        let text: String
-        let symbol: String
-        let startedAt: TimeInterval
-        let duration: TimeInterval
-    }
-
     public var theme: ThemeDefinition
     public var barLength: CGFloat
     public private(set) var energy: CGFloat = 0
     public private(set) var isAnimating = false
+    /// 到期后的淡出窗口：到期先标记 .expiring，0.25s 后移除。
+    private static let bubbleFadeSeconds: TimeInterval = 0.25
 
     /// 轨迹层局部坐标（面板 isFlipped = true，左上原点）。
     private var trailStart: CGPoint?
@@ -51,11 +46,13 @@ public final class AfterglowView: NSView {
 
     private var particles: [Particle] = []
     private var microGlows: [MicroGlow] = []
-    private var bubble: Bubble?
+    /// v0.6 气泡队列唯一状态源：最多 5 个，队首下标 0。
+    public private(set) var bubbleQueue = BubbleQueueState()
     private var lastKeyAt: TimeInterval = 0
     private var lastTickAt: TimeInterval = 0
     private var baseX: CGFloat { effectAnchor.x }
-    private var baseY: CGFloat { effectAnchor.y }
+    /// 余韵条/粒子/微光统一锚到下划线：面板顶边（flipped 局部 y=0）。
+    private var underlineY: CGFloat { TrailGeometry.underlineY }
 
     public init(theme: ThemeDefinition, barLength: CGFloat) {
         self.theme = theme
@@ -109,7 +106,7 @@ public final class AfterglowView: NSView {
         lastKeyAt = now
         if lastTickAt == 0 { lastTickAt = now }
         energy = min(1, energy + 0.20)
-        microGlows.append(MicroGlow(x: baseX, y: baseY, age: 0))
+        microGlows.append(MicroGlow(x: baseX, y: underlineY, age: 0))
 
         let spawn = min(2, max(0, theme.particleCount - particles.count))
         for _ in 0..<spawn { particles.append(makeParticle()) }
@@ -117,14 +114,27 @@ public final class AfterglowView: NSView {
     }
 
     public func showReminder(
+        taskID: String,
         text: String,
         symbol: String,
         duration: Double,
         now: TimeInterval = Date.timeIntervalSinceReferenceDate
     ) {
-        bubble = Bubble(text: text, symbol: symbol, startedAt: now, duration: duration)
+        let item = BubbleItem(
+            taskID: taskID,
+            title: text,
+            symbol: symbol,
+            duration: duration,
+            startedAt: now
+        )
+        bubbleQueue = reduce(bubbleQueue, .enqueue(item))
         if lastTickAt == 0 { lastTickAt = now }
         isAnimating = true
+    }
+
+    /// 队列清空（停止 / 隐私隐藏时调用）。
+    public func clearReminders() {
+        bubbleQueue = reduce(bubbleQueue, .clear)
     }
 
     /// 每帧推进状态。停手超过 idleSleepSeconds 后能量归零并停止动画（CPU 近 0）。
@@ -141,7 +151,7 @@ public final class AfterglowView: NSView {
         for i in microGlows.indices { microGlows[i].age += dt }
 
         particles = particles.filter { $0.age < $0.lifetime }
-        let bandBottom = baseY + TrailGeometry.particleBandBottom
+        let bandBottom = underlineY + TrailGeometry.barHeight + TrailGeometry.particleBandBottom
         for i in particles.indices {
             // v0.4：只向下掉落，vy 随重力增大；clamp 在下落带底，触底即加速消散。
             particles[i].vy += particles[i].gravity * CGFloat(dt)
@@ -155,7 +165,13 @@ public final class AfterglowView: NSView {
             particles[i].angle += particles[i].spin * dt
         }
 
-        if let active = bubble, now - active.startedAt > active.duration { bubble = nil }
+        // 队列：tick 只标记到期；淡出结束后 expire 真正移除，数组紧凑即"后面补齐"。
+        bubbleQueue = reduce(bubbleQueue, .tick(now: now))
+        let fadingOut = bubbleQueue.items.filter {
+            $0.state == .expiring
+                && now - $0.startedAt >= $0.duration + Self.bubbleFadeSeconds
+        }
+        for item in fadingOut { bubbleQueue = reduce(bubbleQueue, .expire(id: item.id)) }
 
         // 轨迹 0.4s 线性淡出：alpha 归零才真正移除轨迹点。
         if let fadeStart = trailFadeStartedAt {
@@ -168,7 +184,7 @@ public final class AfterglowView: NSView {
             || energy > 0
             || !microGlows.isEmpty
             || !particles.isEmpty
-            || bubble != nil
+            || !bubbleQueue.items.isEmpty
     }
 
     // MARK: - 绘制
@@ -181,7 +197,9 @@ public final class AfterglowView: NSView {
         if energy > 0 { drawAfterglowBar(in: ctx) }
         for glow in microGlows { drawMicroGlow(glow, in: ctx) }
         for particle in particles { drawParticle(particle, in: ctx) }
-        if let bubble { drawBubble(bubble, in: ctx) }
+        for (slot, item) in bubbleQueue.items.enumerated() {
+            drawBubble(item, slot: slot, in: ctx)
+        }
     }
 
     // MARK: 2A 轨迹：渐变线 + 头部微光，不撒粒子
@@ -257,8 +275,11 @@ public final class AfterglowView: NSView {
 
     private func drawAfterglowBar(in ctx: CGContext) {
         let width = max(2, barLength * energy)
-        // v0.4：余韵条从 baseY-12（落在文本行内）下移到 baseY+6，高度 2.4 → 2.0。
-        let rect = NSRect(x: baseX, y: baseY + 6, width: width, height: 2.0)
+        // v0.6 根因修复：原先画在 baseY-12（<baseY）成了上划线。
+        // 现在锚到 caret 行下边缘 +3pt 的下划线（面板顶边，flipped y=0），向下绘制。
+        let rect = NSRect(
+            x: baseX, y: underlineY, width: width, height: TrailGeometry.barHeight
+        )
 
         // 1A：深色圆角底（宽度 +1.6）
         theme.outlineColor.setFill()
@@ -270,12 +291,13 @@ public final class AfterglowView: NSView {
         theme.glow.withAlphaComponent(theme.barOpacity * energy).setFill()
         NSBezierPath(roundedRect: rect, xRadius: 1.2, yRadius: 1.2).fill()
 
-        // 缓慢呼吸的柔光底：baseY-11 → baseY+7，呼吸 alpha 0.10 → 0.08。
-        radial(center: CGPoint(x: baseX + width / 2, y: baseY + 7),
+        // 柔光中心同样落在下划线中心（下方），不再跑到字形带上方。
+        let haloCenter = CGPoint(x: baseX + width / 2, y: underlineY + TrailGeometry.barHeight / 2)
+        radial(center: haloCenter,
                radius: max(6, width / 2),
                color: theme.outlineColor.withAlphaComponent(0.30 * energy),
                in: ctx)
-        radial(center: CGPoint(x: baseX + width / 2, y: baseY + 7),
+        radial(center: haloCenter,
                radius: max(6, width / 2),
                color: theme.glow.withAlphaComponent(0.08 * energy),
                in: ctx)
@@ -306,7 +328,10 @@ public final class AfterglowView: NSView {
     private func drawParticle(_ p: Particle, in ctx: CGContext) {
         let lifeProgress = p.age / p.lifetime
         // v0.4：越接近下落带底部越淡，触底前已消散（配合 tick 的 y clamp）。
-        let bandProgress = max(0, (p.y - baseY) / TrailGeometry.particleBandBottom)
+        let bandProgress = max(
+            0,
+            (p.y - underlineY - TrailGeometry.barHeight) / TrailGeometry.particleBandBottom
+        )
         let bottomFade = CGFloat(min(1, max(0, (1 - bandProgress) * 2.2)))
         let alpha = CGFloat(min(1, (1 - lifeProgress) * 1.4)) * 0.75 * bottomFade
         let center = CGPoint(x: p.x, y: p.y)
@@ -344,9 +369,9 @@ public final class AfterglowView: NSView {
             ring.stroke()
 
         case .vine:
-            // v0.4：垂丝从轨迹线（p.x, baseY）垂下，不进入文本行。
+            // v0.6：垂丝从下划线（p.x, underlineY+barHeight）垂下，不进入文本行。
             let stem = NSBezierPath()
-            stem.move(to: NSPoint(x: p.x, y: baseY))
+            stem.move(to: NSPoint(x: p.x, y: underlineY + TrailGeometry.barHeight))
             stem.line(to: center)
             theme.outlineColor.withAlphaComponent(alpha * 0.7).setStroke()
             stem.lineWidth = 2
@@ -384,42 +409,59 @@ public final class AfterglowView: NSView {
         }
     }
 
-    private func drawBubble(_ bubble: Bubble, in ctx: CGContext) {
-        let elapsed = Date.timeIntervalSinceReferenceDate - bubble.startedAt
-        // v0.4：起势 0.18 / 停留 4.32 / 收束 0.5 的分段 alpha，不再全程线性衰减。
-        let alpha = CGFloat(ReminderTiming.alpha(elapsed: elapsed, duration: bubble.duration))
+    private func drawBubble(_ item: BubbleItem, slot: Int, in ctx: CGContext) {
+        let elapsed = Date.timeIntervalSinceReferenceDate - item.startedAt
+        // 存活期沿用 v0.4 起势/停留/收束；到期标记后 0.25s 线性淡出再移除。
+        let fade: Double
+        if item.state == .expiring {
+            fade = min(1, max(0, (item.duration + Self.bubbleFadeSeconds - elapsed)
+                / Self.bubbleFadeSeconds))
+        } else {
+            fade = ReminderTiming.alpha(elapsed: elapsed, duration: item.duration)
+        }
+        let alpha = CGFloat(item.alpha) * CGFloat(fade)
         guard alpha > 0 else { return }
 
         let font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        let textWidth = NSString(string: bubble.text).size(withAttributes: [.font: font]).width
+        let textWidth = NSString(string: item.title).size(withAttributes: [.font: font]).width
         let width = min(248, textWidth + 42)
-        let rect = NSRect(x: bubbleAnchor.x, y: bubbleAnchor.y, width: width, height: 22)
+        // 队列按槽位向下错开，不重叠；队首贴锚点，后面依次补齐。
+        let y = bubbleAnchor.y + CGFloat(slot) * (TrailGeometry.bubbleHeight + TrailGeometry.bubbleGap)
+        let rect = NSRect(
+            x: bubbleAnchor.x, y: y, width: width, height: TrailGeometry.bubbleHeight
+        )
+        let path = NSBezierPath(
+            roundedRect: rect,
+            xRadius: TrailGeometry.bubbleHeight / 2,
+            yRadius: TrailGeometry.bubbleHeight / 2
+        )
 
-        let path = NSBezierPath(roundedRect: rect, xRadius: 11, yRadius: 11)
-
-        // 1A：深色 1pt 描边 + blur 2 暗影，文字用 inkColor
+        // v0.6 固定高对比深色胶囊：不采样背景、不新增权限。
         ctx.saveGState()
         ctx.setShadow(
             offset: CGSize(width: 0, height: 2), blur: 2,
-            color: theme.outlineColor.withAlphaComponent(0.6).cgColor
+            color: theme.bubbleFill.withAlphaComponent(0.6 * alpha).cgColor
         )
-        theme.primary.withAlphaComponent(0.18 * alpha).setFill()
+        theme.bubbleFill.withAlphaComponent(alpha).setFill()
         path.fill()
         ctx.restoreGState()
 
-        theme.outlineColor.withAlphaComponent(0.85 * alpha).setStroke()
+        theme.bubbleStroke.withAlphaComponent(alpha).setStroke()
         path.lineWidth = 1
         path.stroke()
 
-        if let image = NSImage(systemSymbolName: bubble.symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)) {
-            image.draw(in: NSRect(x: rect.minX + 10, y: rect.minY + 6, width: 11, height: 11))
-        }
-        NSString(string: bubble.text).draw(
-            in: NSRect(x: rect.minX + 27, y: rect.minY + 5, width: width - 32, height: 14),
+        // 小圆点代替 SF Symbol：在深色胶囊里始终有反差，且无模板着色依赖。
+        let dot = NSBezierPath(ovalIn: NSRect(
+            x: rect.minX + 10, y: rect.midY - 2.5, width: 5, height: 5
+        ))
+        theme.bubbleText.withAlphaComponent(alpha * 0.9).setFill()
+        dot.fill()
+
+        NSString(string: item.title).draw(
+            in: NSRect(x: rect.minX + 24, y: rect.minY + 3, width: width - 30, height: 13),
             withAttributes: [
                 .font: font,
-                .foregroundColor: theme.inkColor.withAlphaComponent(0.95 * alpha),
+                .foregroundColor: theme.bubbleText.withAlphaComponent(alpha),
             ]
         )
     }
@@ -442,10 +484,9 @@ public final class AfterglowView: NSView {
     // MARK: - 粒子生成
 
     private func makeParticle() -> Particle {
-        let speed = theme.driftSpeed
         let size = theme.particleSize * CGFloat.random(in: 0.75...1.25)
 
-        // v0.4：沿轨迹线散布、偏头部 t = 1-(1-u)²；y 恒在线下 baseY+random(0...2)。
+        // v0.6：沿下划线散布、偏头部 t = 1-(1-u)²；y 从下划线处起始。
         let u = CGFloat.random(in: 0...1)
         let t = 1 - (1 - u) * (1 - u)
         let x: CGFloat
@@ -454,17 +495,10 @@ public final class AfterglowView: NSView {
         } else {
             x = baseX
         }
-        let y = baseY + CGFloat.random(in: 0...2)
+        let y = underlineY + TrailGeometry.barHeight + CGFloat.random(in: -1...1)
 
-        // vy0 必须为正（面板 isFlipped，正方向朝下），重力在 tick 中累加。
-        let vx: CGFloat
-        switch theme.style {
-        case .snow:
-            vx = speed * 0.35          // 细雪斜落
-        default:
-            vx = CGFloat.random(in: -0.5...0.5) * speed
-        }
-        let vy = CGFloat.random(in: 2...6)
+        // v0.6：从下划线处向下掉，vy 恒正（面板 isFlipped 正方向朝下），重力逐帧累加。
+        let (vx, vy) = TrailGeometry.fallVelocity(theme: theme)
         let spinRange: Double = theme.style == .petals ? 0.7 : 1.2
 
         return Particle(

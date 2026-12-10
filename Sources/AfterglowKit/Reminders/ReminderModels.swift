@@ -82,3 +82,79 @@ public struct ReminderEvent: Equatable {
     public let playsSound: Bool
     public let linkedTheme: ThemeID?
 }
+
+// MARK: - v0.6 气泡队列（清水方案：纯函数 reducer，最多 5 个槽位）
+
+public enum BubbleState: Equatable {
+    case visible
+    case expiring
+}
+
+public struct BubbleItem: Identifiable, Equatable {
+    public let id: UUID
+    public let taskID: String
+    public let title: String
+    public let symbol: String
+    public let alpha: Double
+    public let duration: TimeInterval
+    public let startedAt: TimeInterval
+    public var state: BubbleState = .visible
+
+    public init(
+        id: UUID = UUID(),
+        taskID: String,
+        title: String,
+        symbol: String,
+        alpha: Double = 0.95,
+        duration: TimeInterval,
+        startedAt: TimeInterval
+    ) {
+        self.id = id
+        self.taskID = taskID
+        self.title = title
+        self.symbol = symbol
+        self.alpha = alpha
+        self.duration = duration
+        self.startedAt = startedAt
+    }
+}
+
+public struct BubbleQueueState: Equatable {
+    public var items: [BubbleItem] = []
+    public static let capacity = 5
+    public init() {}
+}
+
+public enum BubbleQueueEvent {
+    case enqueue(BubbleItem)
+    case tick(now: TimeInterval)
+    case expire(id: UUID)
+    case clear
+}
+
+/// 队列状态机纯函数：满队丢新、同任务去重、到期先标记再移除、数组紧凑即补齐。
+public func reduce(_ state: BubbleQueueState, _ event: BubbleQueueEvent) -> BubbleQueueState {
+    var state = state
+    switch event {
+    case .enqueue(let item):
+        guard !state.items.contains(where: { $0.taskID == item.taskID }) else { return state }
+        guard state.items.count < BubbleQueueState.capacity else { return state }
+        state.items.append(item)
+    case .tick(let now):
+        for i in state.items.indices
+        where state.items[i].state == .visible
+              && now - state.items[i].startedAt >= state.items[i].duration {
+            state.items[i].state = .expiring
+        }
+    case .expire(let id):
+        state.items.removeAll { $0.id == id }
+    case .clear:
+        state.items.removeAll()
+    }
+    return state
+}
+
+/// v0.6 时长统一由全局滑块控制并 clamp 到 [2,6]；per-task durationSeconds 暂不参与。
+public func effectiveDuration(global value: Double) -> TimeInterval {
+    min(6, max(2, value))
+}
