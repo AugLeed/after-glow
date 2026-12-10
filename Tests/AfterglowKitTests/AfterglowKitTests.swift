@@ -129,6 +129,8 @@ final class AfterglowKitTests: XCTestCase {
                 + CaretFailureReason.allCases.map(\.rawValue)
                 + ReminderAnchorKind.allCases.map(\.rawValue)
                 + AudioFailure.allCases.map(\.rawValue)
+                + FocusRoute.allCases.map(\.rawValue)
+                + MarkerPlan.allCases.map(\.rawValue)
                 + ["idle", "preparing", "ready", "degraded", "-"]
         )
 
@@ -599,7 +601,8 @@ final class AfterglowKitTests: XCTestCase {
     }
 
     func testElectronDetectionUsesBundleID() {
-        XCTAssertTrue(ElectronSupport.isElectron(bundleIdentifier: "com.tencent.WeChat", appURL: nil))
+        // 微信不是 Electron（实测设 AXManualAccessibility 返回 -25205），不得走 Electron 唤醒。
+        XCTAssertFalse(ElectronSupport.isElectron(bundleIdentifier: "com.tencent.WeChat", appURL: nil))
         XCTAssertTrue(ElectronSupport.isElectron(bundleIdentifier: "com.hifox.desktop", appURL: nil))
         XCTAssertFalse(ElectronSupport.isElectron(bundleIdentifier: "com.apple.Safari", appURL: nil))
     }
@@ -735,6 +738,165 @@ final class AfterglowKitTests: XCTestCase {
         let reloaded = AppSettings(directory: temp)
         XCTAssertEqual(reloaded.reminderDurationMigrationCount, 0)
         XCTAssertEqual(reloaded.reminders.first(where: { $0.id == "legacy" })?.durationSeconds, 5.0)
+    }
+
+    // MARK: - v0.5 光标定位重构（FocusElementResolver / marker 直传 / 诊断）
+
+    func testFocusCapabilityResolverScoreMissingCapabilityIsUnsupported() {
+        // 只读属性名，不读值：缺选区能力即 unsupported，不强上。
+        let noSelection = FocusCapabilitySnapshot(
+            role: "AXTextArea",
+            attributeNames: Set(["AXValue"]),
+            frame: CGRect(x: 0, y: 0, width: 300, height: 24)
+        )
+        XCTAssertFalse(FocusCapabilityResolver.score(snapshot: noSelection).supported)
+
+        let staticText = FocusCapabilitySnapshot(
+            role: "AXStaticText",
+            attributeNames: Set(["AXSelectedTextRange"]),
+            frame: CGRect(x: 0, y: 0, width: 300, height: 24)
+        )
+        XCTAssertFalse(FocusCapabilityResolver.score(snapshot: staticText).supported)
+    }
+
+    func testFocusCapabilityResolverScorePrefersEditableWithGeometryAndMarker() {
+        let snapshot = FocusCapabilitySnapshot(
+            role: "AXTextArea",
+            attributeNames: Set(["AXSelectedTextRange", "AXSelectedTextMarkerRange", "AXValue"]),
+            frame: CGRect(x: 0, y: 0, width: 300, height: 24)
+        )
+        let score = FocusCapabilityResolver.score(snapshot: snapshot)
+        XCTAssertTrue(score.supported)
+        XCTAssertFalse(score.isSecure)
+        // 10 基础 + 4 几何 + 3 marker + 1 textValue 属性名
+        XCTAssertEqual(score.score, 18)
+
+        let secure = FocusCapabilityResolver.score(snapshot: FocusCapabilitySnapshot(
+            role: "AXSecureTextField",
+            attributeNames: Set(["AXSelectedTextMarkerRange"]),
+            frame: nil
+        ))
+        XCTAssertTrue(secure.supported)
+        XCTAssertTrue(secure.isSecure)
+        XCTAssertEqual(secure.score, 13)
+    }
+
+    func testFocusCandidateSelectorPicksEditableNearAndRespectsBudget() {
+        let mouse = CGPoint(x: 100, y: 100)
+        let far = FocusCandidate(snapshot: FocusCapabilitySnapshot(
+            role: "AXTextArea", attributeNames: Set(["AXSelectedTextRange"]),
+            frame: CGRect(x: 900, y: 900, width: 100, height: 20)
+        ), value: "far")
+        let near = FocusCandidate(snapshot: FocusCapabilitySnapshot(
+            role: "AXTextArea", attributeNames: Set(["AXSelectedTextRange"]),
+            frame: CGRect(x: 100, y: 100, width: 100, height: 20)
+        ), value: "near")
+        let nonEditable = FocusCandidate(snapshot: FocusCapabilitySnapshot(
+            role: "AXStaticText", attributeNames: Set(["AXSelectedTextRange"]),
+            frame: CGRect(x: 100, y: 100, width: 100, height: 20)
+        ), value: "static")
+
+        XCTAssertEqual(
+            FocusCandidateSelector.pick(candidates: [nonEditable, far, near], mouse: mouse)?.value,
+            "near"
+        )
+        XCTAssertNil(FocusCandidateSelector.pick(candidates: [nonEditable], mouse: mouse))
+
+        // 节点预算截断：overflow 更近但排在预算外，不得入选。
+        let overflow = FocusCandidate(snapshot: FocusCapabilitySnapshot(
+            role: "AXTextArea", attributeNames: Set(["AXSelectedTextRange"]),
+            frame: CGRect(x: 100, y: 100, width: 100, height: 20)
+        ), value: "overflow")
+        XCTAssertEqual(
+            FocusCandidateSelector.pick(
+                candidates: [near, overflow], mouse: mouse, maxNodes: 1
+            )?.value,
+            "near"
+        )
+    }
+
+    func testMarkerPlanGoesDirectEvenWithoutCollapseSymbols() {
+        // 关键回归：v0.3 因等 dlsym 符号而静默死；修后符号缺失仍直传。
+        XCTAssertEqual(
+            MarkerPlanResolver.markerPlan(markerRangeAvailable: true, symbolsAvailable: false),
+            .direct
+        )
+        XCTAssertEqual(
+            MarkerPlanResolver.markerPlan(markerRangeAvailable: true, symbolsAvailable: true),
+            .direct
+        )
+        XCTAssertEqual(
+            MarkerPlanResolver.markerPlan(markerRangeAvailable: false, symbolsAvailable: true),
+            .skip
+        )
+        XCTAssertEqual(
+            MarkerPlanResolver.markerPlan(markerRangeAvailable: false, symbolsAvailable: false),
+            .skip
+        )
+    }
+
+    func testCaretResolverTriesMarkerAfterDirectCaretFails() {
+        let provider = FakeCaretProvider(results: [
+            (.directCaret, nil),
+            (.marker, CGRect(x: 5, y: 6, width: 0, height: 18)),
+            (.mouse, CGRect(x: 99, y: 99, width: 0, height: 18)),
+        ])
+        var attempts: [CaretSource] = []
+        let resolved = CaretResolver.firstAvailable(from: provider) { attempts.append($0) }
+        XCTAssertEqual(resolved?.source, .marker)
+        XCTAssertEqual(attempts, [.directCaret, .marker])
+    }
+
+    func testFocusRouteAndMarkerPlanRawValuesMatchDiagnosticsKeys() {
+        XCTAssertEqual(FocusRoute.appFocus.rawValue, "appFocus")
+        XCTAssertEqual(FocusRoute.nearFocus.rawValue, "nearFocus")
+        XCTAssertEqual(FocusRoute.hitTest.rawValue, "hitTest")
+        XCTAssertEqual(FocusRoute.mouseOnly.rawValue, "mouseOnly")
+        XCTAssertEqual(MarkerPlan.direct.rawValue, "direct")
+        XCTAssertEqual(MarkerPlan.collapse.rawValue, "collapse")
+        XCTAssertEqual(MarkerPlan.skip.rawValue, "skip")
+    }
+
+    func testDiagnosticsV05KeysCoverFocusRouteMarkerAndElectronTree() {
+        let diagnostics = AppDiagnostics()
+        var caret = CaretDiagnostics()
+        caret.focusRoutes[.appFocus] = 2
+        caret.focusRoutes[.nearFocus] = 3
+        caret.focusRoutes[.mouseOnly] = 1
+        caret.markerPlans[.direct] = 4
+        caret.markerPlans[.skip] = 1
+        caret.markerSymbolsAvailable = true
+        caret.electronActivations = 1
+        caret.electronTreePopulated = 2
+        diagnostics.updateCaret(caret)
+
+        let payload = diagnostics.payload()
+        XCTAssertEqual(payload["caret.focusRoute.appFocus"], "2")
+        XCTAssertEqual(payload["caret.focusRoute.nearFocus"], "3")
+        XCTAssertEqual(payload["caret.focusRoute.mouseOnly"], "1")
+        XCTAssertEqual(payload["caret.focusRoute.hitTest"], "0")
+        XCTAssertEqual(payload["caret.markerPlan.direct"], "4")
+        XCTAssertEqual(payload["caret.markerPlan.skip"], "1")
+        XCTAssertEqual(payload["markerSymbolsAvailable"], "1")
+        XCTAssertEqual(payload["caretElectronActivations"], "1")
+        XCTAssertEqual(payload["caretElectronTreePopulated"], "2")
+    }
+
+    func testAxRectFromHitTestElementUsesFrameBottomAndClampsOnScreen() {
+        let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        // AX 左上原点：frame 下缘 240，行高取 min(40, 18) = 18 → y = 222，x 内缩 2。
+        let rect = TrailGeometry.axRectFromHitTestElement(
+            frame: CGRect(x: 500, y: 200, width: 300, height: 40), screen: screen
+        )
+        XCTAssertEqual(rect, CGRect(x: 502, y: 222, width: 0, height: 18))
+
+        let off = TrailGeometry.axRectFromHitTestElement(
+            frame: CGRect(x: -50, y: -50, width: 100, height: 20), screen: screen
+        )
+        XCTAssertGreaterThanOrEqual(off.minX, screen.minX)
+        XCTAssertGreaterThanOrEqual(off.minY, screen.minY)
+        XCTAssertLessThanOrEqual(off.maxX, screen.maxX)
+        XCTAssertLessThanOrEqual(off.maxY, screen.maxY)
     }
 }
 

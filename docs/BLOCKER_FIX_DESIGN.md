@@ -187,3 +187,41 @@ enum AudioFailure { case engineStartFailed, graphConnectFailed, noOutputDevice, 
 ## 7. 非目标
 
 Windows 版本、网络/遥测/账号、屏幕录制/麦克风等新权限、主题与视觉重设计、引入第三方库、读取或持久化任何输入内容。
+
+---
+
+## 8. v0.5 光标定位重构（微信 / HIFox）
+
+**根因**：卡点不在六层内部，而在六层之前。`CaretLocator.resolve()` 直接读应用级
+`kAXFocusedUIElement`，微信 / HIFox 返回 -25212 后立即退鼠标兜底，L2~L5 从未执行。
+方向没错，入口顺序错了。
+
+**结构**：在六层 `CaretProbe` 前插入 `FocusElementResolver`，路由顺序：
+
+| 路由 | 做法 | 隐私边界 |
+|---|---|---|
+| R1 appFocus | 现有应用级 `kAXFocusedUIElement`（钉钉命中） | 角色 / 几何 |
+| R2 nearFocus | 从鼠标 hit-test 元素、app AXWindow 出发有界 BFS（深度≤6、节点≤120、roundBudget 内），按能力打分择优 | 只读 `AXUIElementCopyAttributeNames` 属性名 + position/size，不读任何字符串值 |
+| R3 electronWake | `AXManualAccessibility` 追加 `AXEnhancedUserInterface`，0/80/160ms 有界重读 | 只枚举角色 |
+| R4 marker | 直接把 `AXSelectedTextMarkerRange` 传给 `AXBoundsForTextMarkerRange`，collapse 降兜底，符号可用性进诊断 | 只操作 range / marker / 几何 |
+| R5 hitTest | 系统级 hit-test + 祖先链；拿不到才零宽鼠标 rect | 几何 |
+
+能力打分是 Cotabby `FocusCapabilityResolver` 的隐私裁剪版：四项能力（textValue /
+selectionRange / caretBounds / editableTarget）全部改判**属性名是否存在**，必需项是
+“可编辑 role + 选区属性二选一”，有几何 / marker 能力加分。绝不读“两侧有界文本”。
+
+**副产物修正**：`ElectronSupport` 移除 `wechat` 白名单，改以 Electron Framework 是否存在
+为准——微信实测设 `AXManualAccessibility` 返回 -25205，按原生 AX 处理。
+
+**诊断 key**（全为枚举 rawValue + 整数，内存态、可清零，无坐标 / 文本 / 键码）：
+`caret.focusRoute.*`、`caret.markerPlan.*`、`markerSymbolsAvailable`、
+`caretElectronTreePopulated`（连同既有 `caretElectronActivations` / `caretElectronWebAreaSeen`）。
+
+**真机判定**：
+- 钉钉：`focusRoute.appFocus > 0` 且 `caretLastUsed=direct_caret`。
+- 微信：期望 `focusRoute.nearFocus > 0`、`caret.marker > 0`、`caretLastUsed=marker`；
+  若 `caretLastUsed=mouse` 且 `markerSymbolsAvailable=0` 是符号问题，若 `nearFocus=0` 是枚举入口问题。
+- HIFox：看 `caretElectronActivations` / `caretElectronTreePopulated`；树唤不醒则只剩鼠标兜底，
+  需王林确认是否接受体验降级。
+
+**明确排除**：输入法 / IMK、火山引擎文章常量、OCR、读取或上传任何输入文字内容。

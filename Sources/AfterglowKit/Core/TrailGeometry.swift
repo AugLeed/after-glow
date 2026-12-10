@@ -104,6 +104,29 @@ public enum TrailGeometry {
         CGRect(x: point.x, y: screen.maxY - point.y - height, width: 0, height: height)
     }
 
+    /// hit-test 命中的可编辑元素 frame（AX 左上原点）→ caret rect。
+    /// 取 frame 下缘的零宽竖线，按屏幕做有界 clamp；只做几何，不读任何内容。
+    /// screen 为 AppKit（左下原点），判屏时把 AX 点翻一次。
+    public static func axRectFromHitTestElement(frame: CGRect, screen: CGRect) -> CGRect {
+        let height = frame.height > 0 ? min(frame.height, caretFallbackHeight) : caretFallbackHeight
+        var rect = CGRect(
+            x: frame.minX + 2,
+            y: frame.maxY - height,
+            width: 0,
+            height: height
+        )
+        let centerAX = CGPoint(x: rect.midX, y: rect.midY)
+        if !screen.contains(appKitPoint(fromAX: centerAX, screen: screen)) {
+            rect = CGRect(
+                x: clamp(rect.minX, min: screen.minX + 1, max: screen.maxX - 1),
+                y: clamp(rect.minY, min: screen.minY + 1, max: screen.maxY - height - 1),
+                width: 0,
+                height: height
+            )
+        }
+        return rect
+    }
+
     /// AX（左上原点，y 向下）→ AppKit 全局（左下原点，y 向上）。
     public static func appKitPoint(fromAX ax: CGPoint, screen: CGRect) -> CGPoint {
         CGPoint(x: ax.x, y: screen.maxY - ax.y)

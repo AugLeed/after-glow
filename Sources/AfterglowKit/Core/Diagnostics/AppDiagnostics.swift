@@ -81,6 +81,14 @@ public final class AppDiagnostics: ObservableObject {
         result["caretNilRects"] = String(caret.nilRectCount)
         result["caretElectronActivations"] = String(caret.electronActivations)
         result["caretElectronWebAreaSeen"] = String(caret.electronWebAreaSeen)
+        result["caretElectronTreePopulated"] = String(caret.electronTreePopulated)
+        result["markerSymbolsAvailable"] = caret.markerSymbolsAvailable ? "1" : "0"
+        for route in FocusRoute.allCases {
+            result["caret.focusRoute.\(route.rawValue)"] = String(caret.focusRoutes[route] ?? 0)
+        }
+        for plan in MarkerPlan.allCases {
+            result["caret.markerPlan.\(plan.rawValue)"] = String(caret.markerPlans[plan] ?? 0)
+        }
         for source in CaretSource.allCases {
             result["caret.\(source.rawValue)"] = String(caretSources[source] ?? 0)
             result["caretAttempts.\(source.rawValue)"] = String(caret.attempts[source] ?? 0)

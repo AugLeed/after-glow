@@ -55,10 +55,18 @@ public struct CaretDiagnostics: Equatable {
     public var failures: [CaretFailureReason: Int] = [:]
     public var nilRectCount: Int = 0
     public var lastUsed: CaretSource = .none
+    /// 焦点解析路由计数（appFocus/nearFocus/hitTest/mouseOnly/none）。
+    public var focusRoutes: [FocusRoute: Int] = [:]
+    /// marker 子策略计数（direct/collapse/skip）——区分“入口未命中”与“符号缺失”。
+    public var markerPlans: [MarkerPlan: Int] = [:]
+    /// dlsym collapse 符号是否可用（0/1），与 markerRange 是否存在分开判定。
+    public var markerSymbolsAvailable: Bool = false
     /// Electron/Chromium 无障碍树激活次数（每个 pid 一次）。
     public var electronActivations: Int = 0
     /// 激活后 AX 树出现 AXWebArea 的次数（判断 AXManualAccessibility 是否生效）。
     public var electronWebAreaSeen: Int = 0
+    /// 延迟重读后 AX 树出现 AXWebArea 或可编辑节点的次数（含 HIFox 二次唤醒）。
+    public var electronTreePopulated: Int = 0
 
     public init() {}
 
@@ -117,11 +125,12 @@ public struct CaretRequestContext {
     }
 }
 
-/// Electron/Chromium 检测：bundle 内框架优先，bundle-id 白名单兜底。
+/// Electron/Chromium 检测：bundle 内 framework 存在为准，bundle-id 仅兜底白名单。
 public enum ElectronSupport {
     /// 已知 Electron/Chromium 应用（大小写不敏感，前缀匹配）。
+    /// 注意：微信不是 Electron（实测设 AXManualAccessibility 返回 -25205），已移除。
     public static let knownBundleIDSubstrings: [String] = [
-        "wechat", "hifox", "electron", "chromium",
+        "hifox", "electron", "chromium",
     ]
 
     public static func isElectron(bundleIdentifier: String?, appURL: URL?) -> Bool {
@@ -152,6 +161,11 @@ private enum AXTextMarkerBridge {
     static let copyStartMarker: AGCopyStartMarker? = loadCopyStart()
     static let createRange: AGCreateMarkerRange? = loadCreateRange()
 
+    /// 符号可用性诊断位：直传路径不依赖它，collapse 兜底才需要。
+    static var symbolsAvailable: Bool {
+        copyStartMarker != nil && createRange != nil
+    }
+
     private static func libraryHandle() -> UnsafeMutableRawPointer? {
         dlopen(
             "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices",
@@ -177,7 +191,8 @@ private enum AXTextMarkerBridge {
 
 // MARK: - AX 只读数值/枚举辅助
 
-private enum AGax {
+/// internal 供 FocusElementResolver 复用；全部只读属性名/几何/枚举，不读文字内容。
+enum AGax {
     static func setTimeout(_ element: AXUIElement) {
         _ = AXUIElementSetMessagingTimeout(element, Float(CaretLocator.messageTimeout))
     }
@@ -262,28 +277,54 @@ private enum AGax {
         return rect(value)
     }
 
-    /// text-marker 后备：折叠到起点后取 AXBoundsForTextMarkerRange。
-    static func markerBounds(in element: AXUIElement) -> CGRect? {
-        guard let copyStart = AXTextMarkerBridge.copyStartMarker,
-              let createRange = AXTextMarkerBridge.createRange,
-              let markerRange = attribute("AXSelectedTextMarkerRange", from: element) else {
-            return nil
-        }
-        guard let startRef = copyStart(markerRange) else { return nil }
-        // takeRetainedValue 把 +1 所有权交给 ARC，离开作用域自动释放。
-        let start = startRef.takeRetainedValue()
-        guard let collapsedRef = createRange(nil, start, start) else { return nil }
-        let collapsed = collapsedRef.takeRetainedValue()
+    /// dlsym collapse 符号是否可用（诊断位）。
+    static var markerSymbolsAvailable: Bool { AXTextMarkerBridge.symbolsAvailable }
 
+    /// AXBoundsForTextMarkerRange 只取几何，不读文本内容。
+    private static func boundsForTextMarkerRange(_ range: CFTypeRef, in element: AXUIElement) -> CGRect? {
         var value: CFTypeRef?
         let status = AXUIElementCopyParameterizedAttributeValue(
             element,
             "AXBoundsForTextMarkerRange" as CFString,
-            collapsed,
+            range,
             &value
         )
         guard status == .success, let value else { return nil }
         return rect(value)
+    }
+
+    /// 用 dlsym 符号折叠到起点；符号取不到返回 nil（直传路径不依赖它）。
+    private static func collapsedMarkerRange(_ markerRange: CFTypeRef) -> CFTypeRef? {
+        guard let copyStart = AXTextMarkerBridge.copyStartMarker,
+              let createRange = AXTextMarkerBridge.createRange,
+              let startRef = copyStart(markerRange) else { return nil }
+        // takeRetainedValue 把 +1 所有权交给 ARC，离开作用域自动释放。
+        let start = startRef.takeRetainedValue()
+        guard let collapsedRef = createRange(nil, start, start) else { return nil }
+        return collapsedRef.takeRetainedValue()
+    }
+
+    /// text-marker 定位：直接把已折叠的 AXSelectedTextMarkerRange 传给
+    /// AXBoundsForTextMarkerRange（Rime/Squirrel 在微信已验证），collapse 仅作兜底。
+    /// onPlan 同步回报本轮采用的策略，供诊断区分“入口未命中”与“符号缺失”。
+    static func markerBounds(in element: AXUIElement, onPlan: ((MarkerPlan) -> Void)? = nil) -> CGRect? {
+        let markerRange = attribute("AXSelectedTextMarkerRange", from: element)
+        let plan = MarkerPlanResolver.markerPlan(
+            markerRangeAvailable: markerRange != nil,
+            symbolsAvailable: AXTextMarkerBridge.symbolsAvailable
+        )
+        onPlan?(plan)
+        guard let markerRange else { return nil }
+
+        // 主路径：直传（不依赖 collapse 符号）。
+        if let bounds = boundsForTextMarkerRange(markerRange, in: element) {
+            return bounds
+        }
+        // 兜底：dlsym 折叠到起点。
+        guard AXTextMarkerBridge.symbolsAvailable,
+              let collapsed = collapsedMarkerRange(markerRange) else { return nil }
+        onPlan?(.collapse)
+        return boundsForTextMarkerRange(collapsed, in: element)
     }
 
     /// 判断密码框：只读角色/子角色/描述枚举，不读文本。
@@ -332,6 +373,23 @@ private enum AGax {
         }
         return false
     }
+
+    /// 延迟重读判据：AX 树出现 AXWebArea 或任一可编辑节点即算唤醒。有界遍历。
+    static func hasWebAreaOrEditable(in root: AXUIElement, budget: Int = 40) -> Bool {
+        var stack: [AXUIElement] = [root]
+        var visited = 0
+        while let current = stack.popLast(), visited < budget {
+            visited += 1
+            let nodeRole = role(current) ?? ""
+            if nodeRole == "AXWebArea" || FocusCapabilityResolver.editableRoles.contains(nodeRole) {
+                return true
+            }
+            if let children = attribute(kAXChildrenAttribute, from: current) as? [AXUIElement] {
+                stack.append(contentsOf: children)
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - 单次定位的候选层（只依赖只读上下文，运行在后台 AX 队列）
@@ -342,6 +400,8 @@ private final class CaretProbe: CaretProviding {
     let deadline: TimeInterval
     /// 本轮遇到的失败原因，仅枚举，由 CaretLocator 汇总进诊断计数。
     private(set) var failureReasons: [CaretFailureReason] = []
+    /// 本轮 marker 层采用的策略（仅当 marker 候选被实际尝试时才有值）。
+    private(set) var markerPlansUsed: [MarkerPlan] = []
 
     private func note(_ reason: CaretFailureReason) {
         failureReasons.append(reason)
@@ -386,7 +446,9 @@ private final class CaretProbe: CaretProviding {
             }),
             (.marker, { [self] in
                 guard self.hasTime,
-                      let bounds = AGax.markerBounds(in: self.element) else { return nil }
+                      let bounds = AGax.markerBounds(in: self.element, onPlan: { plan in
+                          self.markerPlansUsed.append(plan)
+                      }) else { return nil }
                 return self.convertIfNeeded(bounds)
             }),
             (.textRect, { [self] in
@@ -511,8 +573,10 @@ public final class CaretLocator {
     private func resolve(context: CaretRequestContext) -> CaretInfo {
         var snapshot = diagnostics
         let start = Date.timeIntervalSinceReferenceDate
+        snapshot.markerSymbolsAvailable = AGax.markerSymbolsAvailable
 
         guard let pid = context.pid, pid > 0 else {
+            snapshot.focusRoutes[.mouseOnly, default: 0] += 1
             snapshot.failures[.noFocus, default: 0] += 1
             snapshot.nilRectCount += 1
             let info = mouseFallback(context: context, secure: false)
@@ -528,13 +592,18 @@ public final class CaretLocator {
         if context.isElectron { activateElectron(app, pid: pid, snapshot: &snapshot) }
         AGax.setTimeout(app)
 
-        var focusedCF: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(
-            app, kAXFocusedUIElementAttribute as CFString, &focusedCF
-        )
-        guard status == .success, let focusedCF else {
-            snapshot.failures[status == .invalidUIElement || status == .cannotComplete
-                ? .noPermission : .noFocus, default: 0] += 1
+        // 六层之前先拿可编辑元素：R1 appFocus → R2 nearFocus → R5 hitTest。
+        // 不再因应用级 kAXFocusedUIElement 失败就整条退回鼠标（微信/HIFox 的 -25212 卡点）。
+        guard let resolution = FocusElementResolver.resolve(
+            app: app,
+            context: context,
+            deadline: start + Self.roundBudget,
+            onRoute: { route in
+                snapshot.focusRoutes[route, default: 0] += 1
+            }
+        ) else {
+            snapshot.focusRoutes[.mouseOnly, default: 0] += 1
+            snapshot.failures[.noFocus, default: 0] += 1
             snapshot.nilRectCount += 1
             let info = mouseFallback(context: context, secure: false)
             snapshot.successes[.mouse, default: 0] += 1
@@ -543,11 +612,12 @@ public final class CaretLocator {
             publish(snapshot)
             return info
         }
-        let element = focusedCF as! AXUIElement
+
+        let element = resolution.element
         AGax.setTimeout(element)
 
         let role = AGax.role(element)
-        let secure = AGax.isSecure(element)
+        let secure = resolution.isSecure
 
         let probe = CaretProbe(
             element: element,
@@ -560,15 +630,24 @@ public final class CaretLocator {
         for reason in probe.failureReasons {
             snapshot.failures[reason, default: 0] += 1
         }
+        for plan in probe.markerPlansUsed {
+            snapshot.markerPlans[plan, default: 0] += 1
+        }
         if let located {
             snapshot.successes[located.source, default: 0] += 1
             snapshot.lastUsed = located.source
         } else {
-            snapshot.nilRectCount += 1
-            snapshot.failures[
-                Date.timeIntervalSinceReferenceDate - start >= Self.roundBudget
-                    ? .timeout : .noAnswer, default: 0
-            ] += 1
+            // 精确层全失败：hitTest 路由有元素 frame 兜底，优于裸鼠标。
+            if resolution.route == .hitTest, resolution.hitTestFallbackRect != nil {
+                snapshot.successes[.frame, default: 0] += 1
+                snapshot.lastUsed = .frame
+            } else {
+                snapshot.nilRectCount += 1
+                snapshot.failures[
+                    Date.timeIntervalSinceReferenceDate - start >= Self.roundBudget
+                        ? .timeout : .noAnswer, default: 0
+                ] += 1
+            }
         }
 
         let info: CaretInfo
@@ -579,6 +658,14 @@ public final class CaretLocator {
                 role: role,
                 isSecure: secure,
                 source: located.source
+            )
+        } else if resolution.route == .hitTest, let hitRect = resolution.hitTestFallbackRect {
+            info = CaretInfo(
+                rect: hitRect,
+                bundleIdentifier: context.bundleIdentifier,
+                role: role,
+                isSecure: secure,
+                source: .frame
             )
         } else {
             info = mouseFallback(context: context, secure: secure)
@@ -593,14 +680,28 @@ public final class CaretLocator {
         return info
     }
 
-    /// Electron 每个 pid 首次命中激活一次；读回值不可靠，以 AXWebArea 出现为准。
+    /// Electron 每个 pid 首次命中激活一次；读回值不可靠，以 AX 树出现可编辑节点为准。
+    /// HIFox：设 AXManualAccessibility 树仍空时，追加 AXEnhancedUserInterface + 有界延迟重读。
     private func activateElectron(_ app: AXUIElement, pid: pid_t, snapshot: inout CaretDiagnostics) {
         let inserted = stateLock.lockWithResult { activatedPIDs.insert(pid).inserted }
         guard inserted else { return }
         snapshot.electronActivations += 1
         // Electron 官方公开属性，非 Apple 私有头；失败静默降级。
         _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        if AGax.hasWebArea(in: app) { snapshot.electronWebAreaSeen += 1 }
+        _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+
+        // 0/80/160ms 三次重读（累计 ≤160ms，落在 roundBudget 内）；任一时刻树起来即算激活。
+        let checkpoints: [TimeInterval] = [0, 0.08, 0.16]
+        for (index, at) in checkpoints.enumerated() {
+            if index > 0 {
+                Thread.sleep(forTimeInterval: at - checkpoints[index - 1])
+            }
+            if AGax.hasWebAreaOrEditable(in: app) {
+                snapshot.electronTreePopulated += 1
+                if AGax.hasWebArea(in: app) { snapshot.electronWebAreaSeen += 1 }
+                return
+            }
+        }
     }
 
     private func mouseFallback(context: CaretRequestContext, secure: Bool) -> CaretInfo {
