@@ -253,7 +253,7 @@ public final class SoundEngine {
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var buffers: [SoundID: AVAudioPCMBuffer] = [:]
-    private var currentVolume: Double = 0.35
+    private var currentVolume: Double = 0.6
     private var currentMuted = false
     private var lastPlayed: [SoundID: TimeInterval] = [:]
     private var pendingPreview: SoundID?

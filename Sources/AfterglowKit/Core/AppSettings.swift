@@ -5,7 +5,7 @@ private struct SettingsSnapshot: Codable {
     var isEnabled: Bool = true
     var selectedTheme: ThemeID = .floral
     var selectedSound: SoundID = .dewdrop
-    var volume: Double = 0.35
+    var volume: Double = 0.6
     var isMuted: Bool = false
     var idleSleepSeconds: Double = 3.0
     var barLength: Double = 96
@@ -69,9 +69,15 @@ public final class AppSettings: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = dir.appendingPathComponent("settings.json")
 
+        var migratedLegacyVolume = false
         let snapshot: SettingsSnapshot
         if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode(SettingsSnapshot.self, from: data) {
+           var decoded = try? JSONDecoder().decode(SettingsSnapshot.self, from: data) {
+            // v0.3 默认音量 0.35 → 0.6：仅迁移仍是旧默认值的用户，不覆盖显式调节。
+            if decoded.volume == 0.35 {
+                decoded.volume = 0.6
+                migratedLegacyVolume = true
+            }
             snapshot = decoded
         } else {
             snapshot = SettingsSnapshot()
@@ -90,6 +96,7 @@ public final class AppSettings: ObservableObject {
         self.reminderIdleThresholdSeconds = snapshot.reminderIdleThresholdSeconds
         self.trailPauseSeconds = snapshot.trailPauseSeconds
         self.isLoading = false
+        if migratedLegacyVolume { persist() }
     }
 
     // MARK: - 提醒模型层单一写入口

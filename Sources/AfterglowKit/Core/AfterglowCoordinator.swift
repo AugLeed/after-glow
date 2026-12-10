@@ -28,6 +28,9 @@ public final class AfterglowCoordinator {
     private var lastCaretSecure = false
     private var lastPreviewAcceptedAt: TimeInterval?
     private let previewDebounceInterval: TimeInterval = 0.2
+    /// AX 定位走后台队列，用请求序号丢弃迟到结果，避免旧帧覆盖新轨迹。
+    private var keystrokeRequestID: UInt64 = 0
+    private var lastProcessedRequestID: UInt64 = 0
     /// 连续输入会话：轨迹起止锚点与 2s 生命周期，同时决定提醒气泡贴光标还是贴鼠标。
     private var session = TrailSession()
 
@@ -170,7 +173,7 @@ public final class AfterglowCoordinator {
         }
         panel.orderOut(nil)
         session.clear()
-        view.setTrail(start: nil, end: nil)
+        view.clearTrailImmediately()
         started = false
     }
 
@@ -210,16 +213,26 @@ public final class AfterglowCoordinator {
         // 本地计数：只加一，不记录键位/时间/内容。
         keystrokes.record()
 
-        let caret = caretLocator.currentCaret()
+        keystrokeRequestID += 1
+        let requestID = keystrokeRequestID
+        caretLocator.locate { [weak self] caret in
+            guard let self, requestID >= self.lastProcessedRequestID else { return }
+            self.lastProcessedRequestID = requestID
+            self.apply(caret: caret)
+        }
+    }
+
+    /// 主线程应用一次 AX 定位结果（结果/诊断已由 CaretLocator 投递到主线程）。
+    private func apply(caret: CaretInfo) {
         lastCaretSecure = caret.isSecure
         let status = privacy.status(
             secureInput: caret.isSecure,
             idleThreshold: settings.reminderIdleThresholdSeconds
         )
         guard !status.shouldHide, let rect = caret.rect else {
-            // 隐私隐藏 / 拿不到光标：连同轨迹会话一起清，绝不把轨迹留在密码框上。
+            // 隐私隐藏 / 拿不到光标：立即清轨迹，绝不把轨迹留在密码框上。
             session.clear()
-            view.setTrail(start: nil, end: nil)
+            view.clearTrailImmediately()
             panel.orderOut(nil)
             return
         }
@@ -249,7 +262,13 @@ public final class AfterglowCoordinator {
 
     private func presentReminder(_ task: ReminderTask) {
         guard settings.isEnabled, settings.reminderMasterEnabled else { return }
-        let caret = caretLocator.currentCaret()
+        caretLocator.locate { [weak self] caret in
+            guard let self else { return }
+            self.applyReminder(task, caret: caret)
+        }
+    }
+
+    private func applyReminder(_ task: ReminderTask, caret: CaretInfo) {
         let status = privacy.status(
             secureInput: caret.isSecure,
             idleThreshold: settings.reminderIdleThresholdSeconds
@@ -269,9 +288,11 @@ public final class AfterglowCoordinator {
         )
         switch anchor {
         case .caret(let rect):
+            diagnostics.recordReminderAnchor(.caret)
             view.setBubbleAnchor(TrailGeometry.caretBubbleAnchor)
             positionPanel(below: rect)
         case .mouse(let point):
+            diagnostics.recordReminderAnchor(.mouse)
             // 无键入时不显示轨迹；mouseLocation 已是 AppKit 坐标，place(belowMouse:) 不翻转。
             view.setTrail(start: nil, end: nil)
             view.setBubbleAnchor(TrailGeometry.mouseBubbleAnchor)

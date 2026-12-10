@@ -119,13 +119,15 @@ final class AfterglowKitTests: XCTestCase {
         let diagnostics = AppDiagnostics()
         diagnostics.updatePermission(.ready)
         diagnostics.updateTap(TapDiagnostics())
-        diagnostics.recordCaretSource(.selectedRangeBounds)
+        diagnostics.recordCaretSource(.directCaret)
         diagnostics.updateAudio(.ready, counters: AudioCounters())
 
         let allowed = Set(
             PermissionState.allCases.map(\.rawValue)
                 + TapState.allCases.map(\.rawValue)
                 + CaretSource.allCases.map(\.rawValue)
+                + CaretFailureReason.allCases.map(\.rawValue)
+                + ReminderAnchorKind.allCases.map(\.rawValue)
                 + AudioFailure.allCases.map(\.rawValue)
                 + ["idle", "preparing", "ready", "degraded", "-"]
         )
@@ -211,18 +213,18 @@ final class AfterglowKitTests: XCTestCase {
 
     func testCaretResolverPicksFirstAvailableLayerAndStops() {
         let provider = FakeCaretProvider(results: [
-            (.selectedRangeBounds, nil),
-            (.previousCharacterEdge, nil),
-            (.visibleRangeBounds, CGRect(x: 1, y: 2, width: 3, height: 4)),
-            (.focusedElementFrame, CGRect(x: 9, y: 9, width: 9, height: 9)),
+            (.directCaret, nil),
+            (.textRect, nil),
+            (.marker, CGRect(x: 1, y: 2, width: 3, height: 4)),
+            (.frame, CGRect(x: 9, y: 9, width: 9, height: 9)),
         ])
         var attempts: [CaretSource] = []
         let resolved = CaretResolver.firstAvailable(from: provider) { attempts.append($0) }
-        XCTAssertEqual(resolved?.source, .visibleRangeBounds)
+        XCTAssertEqual(resolved?.source, .marker)
         XCTAssertEqual(resolved?.rect, CGRect(x: 1, y: 2, width: 3, height: 4))
-        XCTAssertEqual(attempts, [.selectedRangeBounds, .previousCharacterEdge, .visibleRangeBounds])
+        XCTAssertEqual(attempts, [.directCaret, .textRect, .marker])
 
-        let allNil = FakeCaretProvider(results: [(.selectedRangeBounds, nil), (.ancestorFrame, nil)])
+        let allNil = FakeCaretProvider(results: [(.directCaret, nil), (.frame, nil)])
         XCTAssertNil(CaretResolver.firstAvailable(from: allNil))
     }
 
@@ -339,50 +341,50 @@ final class AfterglowKitTests: XCTestCase {
         let first = CGRect(x: 100, y: 200, width: 0, height: 20)
 
         XCTAssertEqual(
-            session.feed(rect: first, source: .selectedRangeBounds,
+            session.feed(rect: first, source: .directCaret,
                          now: 10, pause: pause, lineTolerance: tolerance),
             .started
         )
-        XCTAssertEqual(session.startPoint, CGPoint(x: 100, y: 220))
+        XCTAssertEqual(session.startPoint, CGPoint(x: 100, y: 223))
 
         let sameLine = CGRect(x: 160, y: 200, width: 0, height: 20)
         XCTAssertEqual(
-            session.feed(rect: sameLine, source: .selectedRangeBounds,
+            session.feed(rect: sameLine, source: .directCaret,
                          now: 10.5, pause: pause, lineTolerance: tolerance),
             .extended
         )
-        XCTAssertEqual(session.startPoint, CGPoint(x: 100, y: 220))
-        XCTAssertEqual(session.endPoint, CGPoint(x: 160, y: 220))
+        XCTAssertEqual(session.startPoint, CGPoint(x: 100, y: 223))
+        XCTAssertEqual(session.endPoint, CGPoint(x: 160, y: 223))
 
         // 换行：以当前行起点重新起段，不跨段拉伸。
         let nextLine = CGRect(x: 300, y: 500, width: 0, height: 20)
         XCTAssertEqual(
-            session.feed(rect: nextLine, source: .selectedRangeBounds,
+            session.feed(rect: nextLine, source: .directCaret,
                          now: 10.8, pause: pause, lineTolerance: tolerance),
             .restarted
         )
-        XCTAssertEqual(session.startPoint, CGPoint(x: 300, y: 520))
+        XCTAssertEqual(session.startPoint, CGPoint(x: 300, y: 523))
         XCTAssertEqual(session.endPoint, session.startPoint)
 
         // 停手 2s 后再次键入：新起点。
         let afterPause = CGRect(x: 400, y: 500, width: 0, height: 20)
         XCTAssertEqual(
-            session.feed(rect: afterPause, source: .selectedRangeBounds,
+            session.feed(rect: afterPause, source: .directCaret,
                          now: 13, pause: pause, lineTolerance: tolerance),
             .started
         )
-        XCTAssertEqual(session.startPoint, CGPoint(x: 400, y: 520))
+        XCTAssertEqual(session.startPoint, CGPoint(x: 400, y: 523))
     }
 
     func testTrailSessionAutoWrapRestartsWhenLineHeightExceedsTolerance() {
         var session = TrailSession()
         let rect = CGRect(x: 50, y: 300, width: 0, height: 20)
-        session.feed(rect: rect, source: .selectedRangeBounds,
+        session.feed(rect: rect, source: .directCaret,
                      now: 1, pause: 2, lineTolerance: TrailGeometry.lineTolerance)
         // 行高 20 → 容差 max(6, 12) = 12；自动换行位移 20 > 12，重新起段。
         let wrapped = CGRect(x: 50, y: 320, width: 0, height: 20)
         XCTAssertEqual(
-            session.feed(rect: wrapped, source: .selectedRangeBounds,
+            session.feed(rect: wrapped, source: .directCaret,
                          now: 1.1, pause: 2, lineTolerance: TrailGeometry.lineTolerance),
             .restarted
         )
@@ -391,7 +393,7 @@ final class AfterglowKitTests: XCTestCase {
     func testTrailSessionIsActiveBoundaryAndExpireIdempotent() {
         var session = TrailSession()
         session.feed(rect: CGRect(x: 0, y: 0, width: 0, height: 16),
-                     source: .selectedRangeBounds, now: 10, pause: 2, lineTolerance: 6)
+                     source: .directCaret, now: 10, pause: 2, lineTolerance: 6)
         XCTAssertTrue(session.isActive(at: 11.99, pause: 2))
         XCTAssertFalse(session.isActive(at: 12, pause: 2))
         XCTAssertFalse(session.expire(now: 11.99, pause: 2))
@@ -404,16 +406,16 @@ final class AfterglowKitTests: XCTestCase {
     func testTrailAnchorPreciseAndDegradedSources() {
         let rect = CGRect(x: 10, y: 20, width: 30, height: 40)
         XCTAssertEqual(
-            TrailGeometry.anchor(for: rect, source: .selectedRangeBounds),
-            CGPoint(x: 10, y: 60)
+            TrailGeometry.anchor(for: rect, source: .directCaret),
+            CGPoint(x: 10, y: 63)
         )
         XCTAssertEqual(
-            TrailGeometry.anchor(for: rect, source: .focusedElementFrame),
-            CGPoint(x: 12, y: 58)
+            TrailGeometry.anchor(for: rect, source: .frame),
+            CGPoint(x: 12, y: 61)
         )
         XCTAssertEqual(
-            TrailGeometry.anchor(for: rect, source: .ancestorFrame),
-            CGPoint(x: 12, y: 58)
+            TrailGeometry.anchor(for: rect, source: .frame),
+            CGPoint(x: 12, y: 61)
         )
     }
 
@@ -522,6 +524,84 @@ final class AfterglowKitTests: XCTestCase {
         settings.trailPauseSeconds = 3.5
         settings.flush()
         XCTAssertEqual(AppSettings(directory: temp).trailPauseSeconds, 3.5)
+    }
+
+    // MARK: - v0.3 分层 AX / 坐标转换 / 渐变 / 音量
+
+    func testCaretSourceRawValuesMatchDiagnosticsKeys() {
+        XCTAssertEqual(CaretSource.directCaret.rawValue, "direct_caret")
+        XCTAssertEqual(CaretSource.marker.rawValue, "marker")
+        XCTAssertEqual(CaretSource.textRect.rawValue, "text_rect")
+        XCTAssertEqual(CaretSource.frame.rawValue, "frame")
+        XCTAssertEqual(CaretSource.mouse.rawValue, "mouse")
+    }
+
+    func testLocalToGlobalCaretCandidatesUseFlipAndDirect() {
+        let window = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let local = CGRect(x: 100, y: 50, width: 0, height: 20)
+        let candidates = TrailGeometry.caretGlobalCandidates(local: local, windowFrame: window)
+        XCTAssertEqual(candidates[0], CGRect(x: 100, y: 730, width: 0, height: 20))
+        XCTAssertEqual(candidates[1], CGRect(x: 100, y: 50, width: 0, height: 20))
+
+        // 翻转候选落屏外、直加候选在屏时选后者；不硬编码主屏高度。
+        let upperHalf = CGRect(x: 0, y: 0, width: 1000, height: 500)
+        XCTAssertEqual(
+            TrailGeometry.caretGlobalRect(local: local, windowFrame: window, screens: [upperHalf]),
+            candidates[1]
+        )
+    }
+
+    func testMouseFallbackConvertsAppKitToAXWithoutDoubleFlip() {
+        let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let rect = TrailGeometry.axRectFromMouse(
+            CGPoint(x: 500, y: 400), screen: screen, height: 18
+        )
+        XCTAssertEqual(rect, CGRect(x: 500, y: 662, width: 0, height: 18))
+    }
+
+    func testTrailFadeIsLinearOverPointFourSeconds() {
+        XCTAssertEqual(TrailFade.duration, 0.4)
+        XCTAssertEqual(TrailFade.alpha(elapsed: 0), 1)
+        XCTAssertEqual(TrailFade.alpha(elapsed: 0.2), 0.5, accuracy: 0.001)
+        XCTAssertEqual(TrailFade.alpha(elapsed: 0.4), 0)
+        XCTAssertEqual(TrailFade.alpha(elapsed: 0.8), 0)
+    }
+
+    func testDefaultVolumeIsPointSixAndLegacyDefaultMigrates() {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("afterglow-volume-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        XCTAssertEqual(AppSettings(directory: temp).volume, 0.6)
+        let url = temp.appendingPathComponent("Afterglow", isDirectory: true)
+            .appendingPathComponent("settings.json")
+        try? "{\"volume\":0.35}".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertEqual(AppSettings(directory: temp).volume, 0.6)
+    }
+
+    func testDiagnosticsCountCaretFailuresElectronAndReminderAnchors() {
+        let diagnostics = AppDiagnostics()
+        var caret = CaretDiagnostics()
+        caret.failures[.noWindow] = 2
+        caret.electronActivations = 1
+        caret.electronWebAreaSeen = 1
+        diagnostics.updateCaret(caret)
+        diagnostics.recordReminderAnchor(.caret)
+        diagnostics.recordReminderAnchor(.mouse)
+        diagnostics.recordReminderAnchor(.mouse)
+
+        let payload = diagnostics.payload()
+        XCTAssertEqual(payload["caretFailure.noWindow"], "2")
+        XCTAssertEqual(payload["caretElectronActivations"], "1")
+        XCTAssertEqual(payload["caretElectronWebAreaSeen"], "1")
+        XCTAssertEqual(payload["reminderAnchor.caret"], "1")
+        XCTAssertEqual(payload["reminderAnchor.mouse"], "2")
+    }
+
+    func testElectronDetectionUsesBundleID() {
+        XCTAssertTrue(ElectronSupport.isElectron(bundleIdentifier: "com.tencent.WeChat", appURL: nil))
+        XCTAssertTrue(ElectronSupport.isElectron(bundleIdentifier: "com.hifox.desktop", appURL: nil))
+        XCTAssertFalse(ElectronSupport.isElectron(bundleIdentifier: "com.apple.Safari", appURL: nil))
     }
 }
 

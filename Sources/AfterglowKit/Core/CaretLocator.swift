@@ -1,32 +1,64 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 
-/// 光标位置的来源（纯元数据，供分层降级诊断计数）。
+/// 光标位置来源（纯元数据，供分层降级诊断计数）。
+/// rawValue 即写入诊断计数的键名，真机按这些名字判断哪条路径生效。
 public enum CaretSource: String, Codable, CaseIterable, Equatable, Sendable {
-    case selectedRangeBounds
-    case previousCharacterEdge
-    case visibleRangeBounds
-    case focusedElementFrame
-    case ancestorFrame
+    case directCaret = "direct_caret"   // L2 AXSelectedTextRange + AXBoundsForRange
+    case marker = "marker"              // L3 AXSelectedTextMarkerRange + AXBoundsForTextMarkerRange
+    case textRect = "text_rect"         // L4 前一字符边界反推
+    case frame = "frame"                // L5 焦点文本元素 / 祖先 frame 底边
+    case mouse = "mouse"                // L6 兜底鼠标
     case none
 }
 
+/// 失败原因（枚举，无内容），只进内存态计数。
+public enum CaretFailureReason: String, Codable, CaseIterable, Equatable, Sendable {
+    case noFocus
+    case noPermission
+    case noAnswer
+    case zeroSize
+    case timeout
+    case noWindow
+    case staleFocus
+}
+
 public struct CaretInfo {
-    /// 辅助功能返回的全局屏幕坐标（原点在左上），nil 表示当前焦点拿不到可用几何。
+    /// 全局 AX 坐标系（左上原点）下的矩形，nil 表示拿不到可用几何。
     public let rect: CGRect?
     public let bundleIdentifier: String?
     public let role: String?
     public let isSecure: Bool
     public let source: CaretSource
+
+    public init(
+        rect: CGRect?,
+        bundleIdentifier: String?,
+        role: String?,
+        isSecure: Bool,
+        source: CaretSource
+    ) {
+        self.rect = rect
+        self.bundleIdentifier = bundleIdentifier
+        self.role = role
+        self.isSecure = isSecure
+        self.source = source
+    }
 }
 
 /// 分层降级的内存态计数：只有枚举与计数，不含坐标 / 内容，重启即清零。
 public struct CaretDiagnostics: Equatable {
     public var attempts: [CaretSource: Int] = [:]
     public var successes: [CaretSource: Int] = [:]
+    public var failures: [CaretFailureReason: Int] = [:]
     public var nilRectCount: Int = 0
     public var lastUsed: CaretSource = .none
+    /// Electron/Chromium 无障碍树激活次数（每个 pid 一次）。
+    public var electronActivations: Int = 0
+    /// 激活后 AX 树出现 AXWebArea 的次数（判断 AXManualAccessibility 是否生效）。
+    public var electronWebAreaSeen: Int = 0
 
     public init() {}
 
@@ -56,172 +88,101 @@ public enum CaretResolver {
     }
 }
 
-/// 通过辅助功能 API 获取光标/选中文本的位置，用于把动效贴在光标下方而不遮字。
-/// 只读取位置与角色等数值/枚举信息，不读取文本内容。
-///
-/// 本轮修复：单一条目拿到 `kAXSelectedTextRange` 才定位过窄，改为分层降级：
-/// 选中范围 → 可见范围 → 焦点元素几何 → 祖先几何 → 放弃（宁可隐藏也不乱猜）。
-public final class CaretLocator {
+/// 主线程采集、后台 AX 队列使用的只读上下文。避免在后台线程访问 AppKit 全局状态。
+public struct CaretRequestContext {
+    public let pid: pid_t?
+    public let mouse: CGPoint
+    public let screens: [CGRect]
+    public let fallbackScreen: CGRect
+    public let bundleIdentifier: String?
+    public let appURL: URL?
+    public let isElectron: Bool
 
-    /// 每次定位后回报来源，仅用于内存态计数（不含坐标或内容）。
-    public var onCaretSource: ((CaretSource) -> Void)?
-    public var onCaretDiagnostics: ((CaretDiagnostics) -> Void)?
-    public private(set) var diagnostics = CaretDiagnostics()
-
-    private var currentElement: AXUIElement?
-
-    public init() {}
-
-    public func resetDiagnostics() {
-        diagnostics.reset()
-        onCaretDiagnostics?(diagnostics)
+    public init(
+        pid: pid_t?,
+        mouse: CGPoint,
+        screens: [CGRect],
+        fallbackScreen: CGRect,
+        bundleIdentifier: String?,
+        appURL: URL?,
+        isElectron: Bool
+    ) {
+        self.pid = pid
+        self.mouse = mouse
+        self.screens = screens
+        self.fallbackScreen = fallbackScreen
+        self.bundleIdentifier = bundleIdentifier
+        self.appURL = appURL
+        self.isElectron = isElectron
     }
+}
 
-    public func currentCaret() -> CaretInfo {
-        let system = AXUIElementCreateSystemWide()
-        var focusedCF: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(
-            system,
-            kAXFocusedUIElementAttribute as CFString,
-            &focusedCF
-        )
-        guard result == .success, let focusedCF else {
-            currentElement = nil
-            diagnostics.nilRectCount += 1
-            onCaretDiagnostics?(diagnostics)
-            let info = CaretInfo(
-                rect: nil, bundleIdentifier: nil, role: nil, isSecure: false, source: .none
-            )
-            onCaretSource?(.none)
-            return info
+/// Electron/Chromium 检测：bundle 内框架优先，bundle-id 白名单兜底。
+public enum ElectronSupport {
+    /// 已知 Electron/Chromium 应用（大小写不敏感，前缀匹配）。
+    public static let knownBundleIDSubstrings: [String] = [
+        "wechat", "hifox", "electron", "chromium",
+    ]
+
+    public static func isElectron(bundleIdentifier: String?, appURL: URL?) -> Bool {
+        if let id = bundleIdentifier?.lowercased(),
+           knownBundleIDSubstrings.contains(where: { id.contains($0) }) {
+            return true
         }
-        let element = focusedCF as! AXUIElement
-        currentElement = element
+        guard let appURL else { return false }
+        let frameworks = appURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Frameworks", isDirectory: true)
+        let fm = FileManager.default
+        return ["Electron Framework.framework", "Chromium Embedded Framework.framework"]
+            .contains { fm.fileExists(atPath: frameworks.appendingPathComponent($0).path) }
+    }
+}
 
-        let role = stringAttribute(kAXRoleAttribute, from: element)
-        let roleDescription = stringAttribute(kAXRoleDescriptionAttribute, from: element)
-        let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let secure = isSecureElement(element, role: role, roleDescription: roleDescription)
+// MARK: - AXTextMarker 弱链接桥
+//
+// `AXTextMarkerRangeCopyStartMarker` / `AXTextMarkerRangeCreate` 在 Swift 下的符号可见性
+// 随 SDK 变化（HIServices 私有头）。按方案要求用 dlsym 运行时取符号，取不到就静默降级，
+// 不在编译/link 期引入硬依赖。只操作 range/marker，不读任何文字内容。
 
-        var snapshot = diagnostics
-        let located = CaretResolver.firstAvailable(from: self) { source in
-            snapshot.attempts[source, default: 0] += 1
-        }
-        if let located {
-            snapshot.successes[located.source, default: 0] += 1
-            snapshot.lastUsed = located.source
-        } else {
-            // 拿不到就不猜位置：Coordinator 会隐藏浮层。
-            snapshot.nilRectCount += 1
-        }
-        diagnostics = snapshot
-        onCaretDiagnostics?(snapshot)
+private typealias AGCopyStartMarker = @convention(c) (CFTypeRef) -> Unmanaged<CFTypeRef>?
+private typealias AGCreateMarkerRange = @convention(c) (CFAllocator?, CFTypeRef, CFTypeRef) -> Unmanaged<CFTypeRef>?
 
-        let info = CaretInfo(
-            rect: located?.rect,
-            bundleIdentifier: bundleID,
-            role: role,
-            isSecure: secure,
-            source: located?.source ?? .none
-        )
-        onCaretSource?(info.source)
-        return info
+private enum AXTextMarkerBridge {
+    static let copyStartMarker: AGCopyStartMarker? = loadCopyStart()
+    static let createRange: AGCreateMarkerRange? = loadCreateRange()
+
+    private static func libraryHandle() -> UnsafeMutableRawPointer? {
+        dlopen(
+            "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices",
+            RTLD_NOW
+        ) ?? dlopen(nil, RTLD_NOW)
     }
 
-    // MARK: - 分层降级
-
-    private func selectedRangeBounds(for element: AXUIElement) -> CGRect? {
-        guard let value = attribute(kAXSelectedTextRangeAttribute, from: element),
-              let range = cfRange(from: value),
-              let rect = bounds(for: range, in: element),
-              rect.width > 0 else { return nil }
-        return rect
+    private static func symbol(_ name: String) -> UnsafeMutableRawPointer? {
+        guard let handle = libraryHandle() else { return nil }
+        return dlsym(handle, name)
     }
 
-    private func previousCharacterEdge(for element: AXUIElement) -> CGRect? {
-        guard let value = attribute(kAXSelectedTextRangeAttribute, from: element),
-              let range = cfRange(from: value),
-              range.location > 0 else { return nil }
-        let previous = CFRange(location: range.location - 1, length: 1)
-        guard let fallback = bounds(for: previous, in: element) else { return nil }
-        return CGRect(
-            x: fallback.maxX,
-            y: fallback.minY,
-            width: 0,
-            height: fallback.height
-        )
+    private static func loadCopyStart() -> AGCopyStartMarker? {
+        guard let ptr = symbol("AXTextMarkerRangeCopyStartMarker") else { return nil }
+        return unsafeBitCast(ptr, to: AGCopyStartMarker.self)
     }
 
-    private func visibleRangeBounds(for element: AXUIElement) -> CGRect? {
-        guard let value = attribute(kAXVisibleCharacterRangeAttribute, from: element),
-              let range = cfRange(from: value) else { return nil }
-        return bounds(for: range, in: element)
+    private static func loadCreateRange() -> AGCreateMarkerRange? {
+        guard let ptr = symbol("AXTextMarkerRangeCreate") else { return nil }
+        return unsafeBitCast(ptr, to: AGCreateMarkerRange.self)
+    }
+}
+
+// MARK: - AX 只读数值/枚举辅助
+
+private enum AGax {
+    static func setTimeout(_ element: AXUIElement) {
+        _ = AXUIElementSetMessagingTimeout(element, Float(CaretLocator.messageTimeout))
     }
 
-    private func firstAncestorFrame(for element: AXUIElement) -> CGRect? {
-        var current = element
-        for _ in 0..<6 {
-            guard let parent = parent(of: current) else { break }
-            if let frame = frame(for: parent) { return frame }
-            current = parent
-        }
-        return nil
-    }
-
-    // MARK: - 私有辅助：全部只读数值 / 枚举，不读内容
-
-    private func bounds(for range: CFRange, in element: AXUIElement) -> CGRect? {
-        var mutableRange = range
-        guard let axRange = AXValueCreate(.cfRange, &mutableRange) else { return nil }
-        var boundsCF: CFTypeRef?
-        let status = AXUIElementCopyParameterizedAttributeValue(
-            element,
-            kAXBoundsForRangeParameterizedAttribute as CFString,
-            axRange,
-            &boundsCF
-        )
-        guard status == .success, let boundsCF else { return nil }
-        let axValue = boundsCF as! AXValue
-        guard AXValueGetType(axValue) == .cgRect else { return nil }
-        var rect = CGRect.zero
-        guard AXValueGetValue(axValue, .cgRect, &rect) else { return nil }
-        return rect
-    }
-
-    private func cfRange(from value: CFTypeRef) -> CFRange? {
-        let ax = value as! AXValue
-        guard AXValueGetType(ax) == .cfRange else { return nil }
-        var range = CFRange(location: 0, length: 0)
-        guard AXValueGetValue(ax, .cfRange, &range) else { return nil }
-        return range
-    }
-
-    private func frame(for element: AXUIElement) -> CGRect? {
-        guard let positionValue = attribute(kAXPositionAttribute, from: element),
-              let sizeValue = attribute(kAXSizeAttribute, from: element),
-              let point = cgPoint(from: positionValue),
-              let size = cgSize(from: sizeValue),
-              size.width > 0, size.height > 0 else { return nil }
-        return CGRect(origin: point, size: size)
-    }
-
-    private func cgPoint(from value: CFTypeRef) -> CGPoint? {
-        let ax = value as! AXValue
-        guard AXValueGetType(ax) == .cgPoint else { return nil }
-        var point = CGPoint.zero
-        guard AXValueGetValue(ax, .cgPoint, &point) else { return nil }
-        return point
-    }
-
-    private func cgSize(from value: CFTypeRef) -> CGSize? {
-        let ax = value as! AXValue
-        guard AXValueGetType(ax) == .cgSize else { return nil }
-        var size = CGSize.zero
-        guard AXValueGetValue(ax, .cgSize, &size) else { return nil }
-        return size
-    }
-
-    private func attribute(_ name: String, from element: AXUIElement) -> CFTypeRef? {
+    static func attribute(_ name: String, from element: AXUIElement) -> CFTypeRef? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else {
             return nil
@@ -229,48 +190,116 @@ public final class CaretLocator {
         return value
     }
 
-    private func stringAttribute(_ name: String, from element: AXUIElement) -> String? {
+    static func string(_ name: String, from element: AXUIElement) -> String? {
         attribute(name, from: element) as? String
     }
 
-    private func parent(of element: AXUIElement) -> AXUIElement? {
-        var parentCF: CFTypeRef?
+    static func role(_ element: AXUIElement) -> String? {
+        string(kAXRoleAttribute, from: element)
+    }
+
+    static func parent(_ element: AXUIElement) -> AXUIElement? {
+        var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(
-            element,
-            kAXParentAttribute as CFString,
-            &parentCF
-        ) == .success, let parentCF else { return nil }
-        let parent = parentCF as! AXUIElement
+            element, kAXParentAttribute as CFString, &value
+        ) == .success, let value else { return nil }
+        let parent = value as! AXUIElement
         return parent
     }
 
-    // MARK: - 安全字段判定
+    static func point(_ value: CFTypeRef) -> CGPoint? {
+        let ax = value as! AXValue
+        guard AXValueGetType(ax) == .cgPoint else { return nil }
+        var point = CGPoint.zero
+        guard AXValueGetValue(ax, .cgPoint, &point) else { return nil }
+        return point
+    }
 
-    private func isSecureElement(
-        _ element: AXUIElement,
-        role: String?,
-        roleDescription: String?
-    ) -> Bool {
-        if role == "AXSecureTextField" { return true }
-        if stringAttribute(kAXSubroleAttribute, from: element) == kAXSecureTextFieldSubrole {
-            return true
+    static func size(_ value: CFTypeRef) -> CGSize? {
+        let ax = value as! AXValue
+        guard AXValueGetType(ax) == .cgSize else { return nil }
+        var size = CGSize.zero
+        guard AXValueGetValue(ax, .cgSize, &size) else { return nil }
+        return size
+    }
+
+    static func rect(_ value: CFTypeRef) -> CGRect? {
+        let ax = value as! AXValue
+        guard AXValueGetType(ax) == .cgRect else { return nil }
+        var rect = CGRect.zero
+        guard AXValueGetValue(ax, .cgRect, &rect) else { return nil }
+        return rect
+    }
+
+    static func cfRange(_ value: CFTypeRef) -> CFRange? {
+        let ax = value as! AXValue
+        guard AXValueGetType(ax) == .cfRange else { return nil }
+        var range = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(ax, .cfRange, &range) else { return nil }
+        return range
+    }
+
+    static func frame(_ element: AXUIElement) -> CGRect? {
+        guard let position = attribute(kAXPositionAttribute, from: element),
+              let sizeValue = attribute(kAXSizeAttribute, from: element),
+              let origin = point(position), let dimensions = size(sizeValue),
+              dimensions.width > 0, dimensions.height > 0 else { return nil }
+        return CGRect(origin: origin, size: dimensions)
+    }
+
+    /// AXBoundsForRange（参数化属性）。只取几何，不取文本内容。
+    static func bounds(for range: CFRange, in element: AXUIElement) -> CGRect? {
+        var mutable = range
+        guard let axRange = AXValueCreate(.cfRange, &mutable) else { return nil }
+        var value: CFTypeRef?
+        let status = AXUIElementCopyParameterizedAttributeValue(
+            element,
+            kAXBoundsForRangeParameterizedAttribute as CFString,
+            axRange,
+            &value
+        )
+        guard status == .success, let value else { return nil }
+        return rect(value)
+    }
+
+    /// text-marker 后备：折叠到起点后取 AXBoundsForTextMarkerRange。
+    static func markerBounds(in element: AXUIElement) -> CGRect? {
+        guard let copyStart = AXTextMarkerBridge.copyStartMarker,
+              let createRange = AXTextMarkerBridge.createRange,
+              let markerRange = attribute("AXSelectedTextMarkerRange", from: element) else {
+            return nil
         }
-        if let desc = roleDescription?.lowercased(),
+        guard let startRef = copyStart(markerRange) else { return nil }
+        // takeRetainedValue 把 +1 所有权交给 ARC，离开作用域自动释放。
+        let start = startRef.takeRetainedValue()
+        guard let collapsedRef = createRange(nil, start, start) else { return nil }
+        let collapsed = collapsedRef.takeRetainedValue()
+
+        var value: CFTypeRef?
+        let status = AXUIElementCopyParameterizedAttributeValue(
+            element,
+            "AXBoundsForTextMarkerRange" as CFString,
+            collapsed,
+            &value
+        )
+        guard status == .success, let value else { return nil }
+        return rect(value)
+    }
+
+    /// 判断密码框：只读角色/子角色/描述枚举，不读文本。
+    static func isSecure(_ element: AXUIElement) -> Bool {
+        if role(element) == "AXSecureTextField" { return true }
+        if string(kAXSubroleAttribute, from: element) == kAXSecureTextFieldSubrole { return true }
+        if let desc = string(kAXRoleDescriptionAttribute, from: element)?.lowercased(),
            desc.contains("password") || desc.contains("密码") || desc.contains("secure text") {
             return true
         }
-        return hasSecureAncestor(element)
-    }
-
-    private func hasSecureAncestor(_ element: AXUIElement) -> Bool {
         var current = element
         for _ in 0..<6 {
-            guard let parent = parent(of: current) else { return false }
-            if stringAttribute(kAXRoleAttribute, from: parent) == "AXSecureTextField" { return true }
-            if stringAttribute(kAXSubroleAttribute, from: parent) == kAXSecureTextFieldSubrole {
-                return true
-            }
-            if let desc = stringAttribute(kAXRoleDescriptionAttribute, from: parent)?.lowercased(),
+            guard let parent = parent(current) else { break }
+            if role(parent) == "AXSecureTextField" { return true }
+            if string(kAXSubroleAttribute, from: parent) == kAXSecureTextFieldSubrole { return true }
+            if let desc = string(kAXRoleDescriptionAttribute, from: parent)?.lowercased(),
                desc.contains("password") || desc.contains("密码") || desc.contains("secure text") {
                 return true
             }
@@ -278,19 +307,341 @@ public final class CaretLocator {
         }
         return false
     }
+
+    /// 沿 parent 链向上找到顶层 AX 窗口，取其全局 frame。
+    static func hostWindowFrame(from element: AXUIElement) -> CGRect? {
+        var current = element
+        for _ in 0..<12 {
+            if role(current) == kAXWindowRole { return frame(current) }
+            guard let parent = parent(current) else { break }
+            current = parent
+        }
+        return nil
+    }
+
+    /// AXWebArea 有界的广度搜索：每个 pid 激活后只走一次，最多若干节点。
+    static func hasWebArea(in root: AXUIElement, budget: Int = 40) -> Bool {
+        var stack: [AXUIElement] = [root]
+        var visited = 0
+        while let current = stack.popLast(), visited < budget {
+            visited += 1
+            if role(current) == "AXWebArea" { return true }
+            if let children = attribute(kAXChildrenAttribute, from: current) as? [AXUIElement] {
+                stack.append(contentsOf: children)
+            }
+        }
+        return false
+    }
 }
 
-// MARK: - CaretProviding
+// MARK: - 单次定位的候选层（只依赖只读上下文，运行在后台 AX 队列）
 
-extension CaretLocator: CaretProviding {
-    public func candidates() -> [(source: CaretSource, resolve: () -> CGRect?)] {
-        guard let element = currentElement else { return [] }
+private final class CaretProbe: CaretProviding {
+    let element: AXUIElement
+    let context: CaretRequestContext
+    let deadline: TimeInterval
+    /// 本轮遇到的失败原因，仅枚举，由 CaretLocator 汇总进诊断计数。
+    private(set) var failureReasons: [CaretFailureReason] = []
+
+    private func note(_ reason: CaretFailureReason) {
+        failureReasons.append(reason)
+    }
+
+    private var hasTime: Bool {
+        Date.timeIntervalSinceReferenceDate < deadline
+    }
+
+    init(element: AXUIElement, context: CaretRequestContext, deadline: TimeInterval) {
+        self.element = element
+        self.context = context
+        self.deadline = deadline
+    }
+
+    /// Electron 的 AXBoundsForRange 返回窗口局部坐标，这里做局部→全局转换。
+    private func convertIfNeeded(_ rect: CGRect?) -> CGRect? {
+        guard let rect else { return nil }
+        if rect.height <= 0 {
+            note(.zeroSize)
+            return nil
+        }
+        guard context.isElectron else { return rect }
+        guard let window = AGax.hostWindowFrame(from: element) else {
+            note(.noWindow)
+            return rect
+        }
+        return TrailGeometry.caretGlobalRect(
+            local: rect, windowFrame: window, screens: context.screens
+        )
+    }
+
+    func candidates() -> [(source: CaretSource, resolve: () -> CGRect?)] {
+        guard hasTime else { return [] }
         return [
-            (.selectedRangeBounds, { self.selectedRangeBounds(for: element) }),
-            (.previousCharacterEdge, { self.previousCharacterEdge(for: element) }),
-            (.visibleRangeBounds, { self.visibleRangeBounds(for: element) }),
-            (.focusedElementFrame, { self.frame(for: element) }),
-            (.ancestorFrame, { self.firstAncestorFrame(for: element) }),
+            (.directCaret, { [self] in
+                guard self.hasTime,
+                      let value = AGax.attribute(kAXSelectedTextRangeAttribute, from: self.element),
+                      let range = AGax.cfRange(value),
+                      let bounds = AGax.bounds(for: range, in: self.element) else { return nil }
+                return self.convertIfNeeded(bounds)
+            }),
+            (.marker, { [self] in
+                guard self.hasTime,
+                      let bounds = AGax.markerBounds(in: self.element) else { return nil }
+                return self.convertIfNeeded(bounds)
+            }),
+            (.textRect, { [self] in
+                guard self.hasTime,
+                      let value = AGax.attribute(kAXSelectedTextRangeAttribute, from: self.element),
+                      let range = AGax.cfRange(value), range.location > 0 else { return nil }
+                let previous = CFRange(location: range.location - 1, length: 1)
+                guard let prior = AGax.bounds(for: previous, in: self.element) else { return nil }
+                let edge = CGRect(
+                    x: prior.maxX, y: prior.minY, width: 0, height: prior.height
+                )
+                return self.convertIfNeeded(edge)
+            }),
+            (.frame, { [self] in
+                guard self.hasTime else { return nil }
+                if let own = AGax.frame(self.element), own.height > 0 { return own }
+                var current = self.element
+                for _ in 0..<6 {
+                    guard self.hasTime, let parent = AGax.parent(current) else { break }
+                    if let candidate = AGax.frame(parent), candidate.height > 0 {
+                        return candidate
+                    }
+                    current = parent
+                }
+                return nil
+            }),
+            (.mouse, { [self] in
+                guard self.hasTime else { return nil }
+                return TrailGeometry.axRectFromMouse(
+                    self.context.mouse,
+                    screen: TrailGeometry.screenFrame(
+                        containingAppKit: self.context.mouse,
+                        screens: self.context.screens,
+                        fallback: self.context.fallbackScreen
+                    ),
+                    height: TrailGeometry.caretFallbackHeight
+                )
+            }),
         ]
+    }
+}
+
+/// 分层降级定位光标。只读取角色/坐标等数值与枚举，绝不读取输入内容。
+///
+/// 流程：主线程采集上下文 → 后台 AX 队列按 L2→L6 逐层尝试（含 Electron 树激活与
+/// 局部→全局转换）→ 回主线程复核前台 pid → 回调。诊断只含枚举与计数。
+public final class CaretLocator {
+
+    public static let messageTimeout: TimeInterval = 0.035
+    public static let roundBudget: TimeInterval = 0.20
+
+    public var onCaretSource: ((CaretSource) -> Void)?
+    public var onCaretDiagnostics: ((CaretDiagnostics) -> Void)?
+    public private(set) var diagnostics: CaretDiagnostics {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return cachedDiagnostics
+        }
+        set {
+            stateLock.lock()
+            cachedDiagnostics = newValue
+            stateLock.unlock()
+        }
+    }
+
+    private let axQueue = DispatchQueue(label: "com.afterglow.caret.ax", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var cachedDiagnostics = CaretDiagnostics()
+    private var activatedPIDs: Set<pid_t> = []
+
+    public init() {}
+
+    /// 清零诊断（仅内存态）。与后台定位共享锁。
+    public func resetDiagnostics() {
+        diagnostics = CaretDiagnostics()
+        publish(diagnostics)
+    }
+
+    /// 发起一次定位；结果和诊断均在回调中投递到主线程。
+    public func locate(completion: @escaping (CaretInfo) -> Void) {
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let screens = NSScreen.screens.map(\.frame)
+        let fallback = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let context = CaretRequestContext(
+            pid: frontmost?.processIdentifier,
+            mouse: NSEvent.mouseLocation,
+            screens: screens,
+            fallbackScreen: fallback,
+            bundleIdentifier: frontmost?.bundleIdentifier,
+            appURL: frontmost?.bundleURL,
+            isElectron: ElectronSupport.isElectron(
+                bundleIdentifier: frontmost?.bundleIdentifier,
+                appURL: frontmost?.bundleURL
+            )
+        )
+
+        axQueue.async { [weak self] in
+            guard let self else { return }
+            var info = self.resolve(context: context)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                // 回主线程复核前台 app：已经切走则丢弃本帧过期坐标。
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier != context.pid {
+                    self.record(.staleFocus)
+                    info = CaretInfo(
+                        rect: nil,
+                        bundleIdentifier: info.bundleIdentifier,
+                        role: info.role,
+                        isSecure: info.isSecure,
+                        source: .none
+                    )
+                    self.publish(self.diagnostics)
+                }
+                completion(info)
+            }
+        }
+    }
+
+    // MARK: - 后台解析
+
+    private func resolve(context: CaretRequestContext) -> CaretInfo {
+        var snapshot = diagnostics
+        let start = Date.timeIntervalSinceReferenceDate
+
+        guard let pid = context.pid, pid > 0 else {
+            snapshot.failures[.noFocus, default: 0] += 1
+            snapshot.nilRectCount += 1
+            let info = mouseFallback(context: context, secure: false)
+            snapshot.successes[.mouse, default: 0] += 1
+            snapshot.lastUsed = .mouse
+            diagnostics = snapshot
+            publish(snapshot)
+            return info
+        }
+
+        let app = AXUIElementCreateApplication(pid)
+        AGax.setTimeout(app)
+        if context.isElectron { activateElectron(app, pid: pid, snapshot: &snapshot) }
+        AGax.setTimeout(app)
+
+        var focusedCF: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(
+            app, kAXFocusedUIElementAttribute as CFString, &focusedCF
+        )
+        guard status == .success, let focusedCF else {
+            snapshot.failures[status == .invalidUIElement || status == .cannotComplete
+                ? .noPermission : .noFocus, default: 0] += 1
+            snapshot.nilRectCount += 1
+            let info = mouseFallback(context: context, secure: false)
+            snapshot.successes[.mouse, default: 0] += 1
+            snapshot.lastUsed = .mouse
+            diagnostics = snapshot
+            publish(snapshot)
+            return info
+        }
+        let element = focusedCF as! AXUIElement
+        AGax.setTimeout(element)
+
+        let role = AGax.role(element)
+        let secure = AGax.isSecure(element)
+
+        let probe = CaretProbe(
+            element: element,
+            context: context,
+            deadline: start + Self.roundBudget
+        )
+        let located = CaretResolver.firstAvailable(from: probe) { source in
+            snapshot.attempts[source, default: 0] += 1
+        }
+        for reason in probe.failureReasons {
+            snapshot.failures[reason, default: 0] += 1
+        }
+        if let located {
+            snapshot.successes[located.source, default: 0] += 1
+            snapshot.lastUsed = located.source
+        } else {
+            snapshot.nilRectCount += 1
+            snapshot.failures[
+                Date.timeIntervalSinceReferenceDate - start >= Self.roundBudget
+                    ? .timeout : .noAnswer, default: 0
+            ] += 1
+        }
+
+        let info: CaretInfo
+        if let located {
+            info = CaretInfo(
+                rect: located.rect,
+                bundleIdentifier: context.bundleIdentifier,
+                role: role,
+                isSecure: secure,
+                source: located.source
+            )
+        } else {
+            info = mouseFallback(context: context, secure: secure)
+            snapshot.successes[.mouse, default: 0] += 1
+            snapshot.lastUsed = .mouse
+        }
+        if Date.timeIntervalSinceReferenceDate - start >= Self.roundBudget {
+            snapshot.failures[.timeout, default: 0] += 1
+        }
+        diagnostics = snapshot
+        publish(snapshot)
+        return info
+    }
+
+    /// Electron 每个 pid 首次命中激活一次；读回值不可靠，以 AXWebArea 出现为准。
+    private func activateElectron(_ app: AXUIElement, pid: pid_t, snapshot: inout CaretDiagnostics) {
+        let inserted = stateLock.lockWithResult { activatedPIDs.insert(pid).inserted }
+        guard inserted else { return }
+        snapshot.electronActivations += 1
+        // Electron 官方公开属性，非 Apple 私有头；失败静默降级。
+        _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        if AGax.hasWebArea(in: app) { snapshot.electronWebAreaSeen += 1 }
+    }
+
+    private func mouseFallback(context: CaretRequestContext, secure: Bool) -> CaretInfo {
+        let screen = TrailGeometry.screenFrame(
+            containingAppKit: context.mouse,
+            screens: context.screens,
+            fallback: context.fallbackScreen
+        )
+        return CaretInfo(
+            rect: TrailGeometry.axRectFromMouse(
+                context.mouse, screen: screen, height: TrailGeometry.caretFallbackHeight
+            ),
+            bundleIdentifier: context.bundleIdentifier,
+            role: nil,
+            isSecure: secure,
+            source: .mouse
+        )
+    }
+
+    // MARK: - 诊断投递（回调始终在主线程）
+
+    private func record(_ reason: CaretFailureReason) {
+        stateLock.lock()
+        cachedDiagnostics.failures[reason, default: 0] += 1
+        stateLock.unlock()
+    }
+
+    private func publish(_ snapshot: CaretDiagnostics) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onCaretDiagnostics?(snapshot)
+        }
+    }
+}
+
+// MARK: - 小工具
+
+private extension NSLock {
+    func lockWithResult<T>(_ body: () -> T) -> T {
+        lock()
+        defer { unlock() }
+        return body()
     }
 }

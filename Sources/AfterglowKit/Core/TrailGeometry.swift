@@ -9,6 +9,10 @@ public enum TrailGeometry {
     public static let lineHeightRatio: CGFloat = 0.6
     public static let trailLineWidth: CGFloat = 2           // 轨迹线宽
     public static let trailLengthLimit: CGFloat = 320       // 单行轨迹长度上限（截尾保头部）
+    /// 轨迹画在 caret rect 下缘再往下一点，绝不覆盖输入行。
+    public static let caretLineGap: CGFloat = 3
+    /// 拿不到 AX 几何时鼠标兜底 caret 的假想行高（只用于几何，不读内容）。
+    public static let caretFallbackHeight: CGFloat = 18
     public static let mouseOffsetX: CGFloat = 12            // 气泡相对鼠标右移
     public static let mouseOffsetY: CGFloat = 14            // 气泡相对鼠标下移
 
@@ -45,17 +49,58 @@ public enum TrailGeometry {
 
     // MARK: - 锚点
 
-    /// 精确来源取行首下沿；降级来源取元素 frame 下沿内缩 2pt（诚实降级，不伪造延伸）。
+    /// 精确来源取行首下沿 + 间隙（不遮字）；frame 来源取元素底边内缩 2pt（诚实降级）。
     public static func anchor(for rect: CGRect, source: CaretSource) -> CGPoint {
         switch source {
-        case .focusedElementFrame, .ancestorFrame:
-            return CGPoint(x: rect.minX + 2, y: rect.maxY - 2)
-        case .selectedRangeBounds, .previousCharacterEdge, .visibleRangeBounds, .none:
-            return CGPoint(x: rect.minX, y: rect.maxY)
+        case .frame:
+            return CGPoint(x: rect.minX + 2, y: rect.maxY - 2 + caretLineGap)
+        case .directCaret, .marker, .textRect, .mouse, .none:
+            return CGPoint(x: rect.minX, y: rect.maxY + caretLineGap)
         }
     }
 
     // MARK: - 坐标转换
+
+    /// Electron/Chromium 的 AXBoundsForRange 可能返回窗口局部坐标（左上原点、Y 向下）。
+    /// 按方案公式给出两个全局候选：
+    /// - 翻转：globalY = winY + winH - localY - caretH
+    /// - 直加：globalY = winY + localY
+    public static func caretGlobalCandidates(local: CGRect, windowFrame: CGRect) -> [CGRect] {
+        let flipped = CGRect(
+            x: windowFrame.minX + local.minX,
+            y: windowFrame.maxY - local.minY - local.height,
+            width: local.width,
+            height: local.height
+        )
+        let direct = CGRect(
+            x: windowFrame.minX + local.minX,
+            y: windowFrame.minY + local.minY,
+            width: local.width,
+            height: local.height
+        )
+        return [flipped, direct]
+    }
+
+    /// 双候选择优：落在宿主窗口全局 frame 内且在屏；都不满足则退回首候选（翻转）。
+    /// 多屏用传入的窗口全局 frame，不硬编码主屏高度。
+    public static func caretGlobalRect(
+        local: CGRect,
+        windowFrame: CGRect,
+        screens: [CGRect]
+    ) -> CGRect? {
+        let candidates = caretGlobalCandidates(local: local, windowFrame: windowFrame)
+        func isPlausible(_ rect: CGRect) -> Bool {
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            guard windowFrame.contains(center) else { return false }
+            return screens.isEmpty || screens.contains { $0.contains(center) }
+        }
+        return candidates.first(where: isPlausible) ?? candidates.first
+    }
+
+    /// 鼠标（AppKit 左下原点）→ AX 全局（左上原点）的兜底 caret rect。绝不翻转鼠标本身两次。
+    public static func axRectFromMouse(_ point: CGPoint, screen: CGRect, height: CGFloat) -> CGRect {
+        CGRect(x: point.x, y: screen.maxY - point.y - height, width: 0, height: height)
+    }
 
     /// AX（左上原点，y 向下）→ AppKit 全局（左下原点，y 向上）。
     public static func appKitPoint(fromAX ax: CGPoint, screen: CGRect) -> CGPoint {

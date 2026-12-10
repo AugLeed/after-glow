@@ -40,6 +40,9 @@ public final class AfterglowView: NSView {
     /// 轨迹层局部坐标（面板 isFlipped = true，左上原点）。
     private var trailStart: CGPoint?
     private var trailEnd: CGPoint?
+    /// 轨迹淡出：约 0.4s 线性 alpha 衰减，归零前保留轨迹点，不再突然 orderOut。
+    private var trailFadeStartedAt: TimeInterval?
+    private var trailAlpha: CGFloat = 1
     /// 气泡/次级元素的局部锚点，由 Coordinator 按光标或鼠标分别设置。
     public var bubbleAnchor: CGPoint = TrailGeometry.caretBubbleAnchor
     private var effectAnchor: CGPoint = CGPoint(x: 4, y: 18)
@@ -66,12 +69,33 @@ public final class AfterglowView: NSView {
 
     // MARK: - 事件输入
 
-    /// 设置轨迹段（局部坐标）。传 nil 清空；清空后渲染循环不再因轨迹而续命。
-    public func setTrail(start: CGPoint?, end: CGPoint?) {
-        trailStart = start
-        trailEnd = end
-        if let end { effectAnchor = end }
-        if start != nil && end != nil { isAnimating = true }
+    /// 设置轨迹段（局部坐标）。新段立即重置淡出；传 nil 则启动 0.4s 渐变淡出。
+    public func setTrail(
+        start: CGPoint?,
+        end: CGPoint?,
+        now: TimeInterval = Date.timeIntervalSinceReferenceDate
+    ) {
+        if let start, let end {
+            trailStart = start
+            trailEnd = end
+            trailFadeStartedAt = nil
+            trailAlpha = 1
+            effectAnchor = end
+            isAnimating = true
+        } else if trailStart != nil, trailEnd != nil {
+            if trailFadeStartedAt == nil { trailFadeStartedAt = now }
+            isAnimating = true
+        } else {
+            clearTrailImmediately()
+        }
+    }
+
+    /// 隐私隐藏 / 停止时立即清掉轨迹，不走淡出。
+    public func clearTrailImmediately() {
+        trailStart = nil
+        trailEnd = nil
+        trailFadeStartedAt = nil
+        trailAlpha = 1
     }
 
     public func setBubbleAnchor(_ point: CGPoint) {
@@ -124,7 +148,14 @@ public final class AfterglowView: NSView {
 
         if let active = bubble, now - active.startedAt > active.duration { bubble = nil }
 
+        // 轨迹 0.4s 线性淡出：alpha 归零才真正移除轨迹点。
+        if let fadeStart = trailFadeStartedAt {
+            trailAlpha = TrailFade.alpha(elapsed: now - fadeStart)
+            if trailAlpha <= 0 { clearTrailImmediately() }
+        }
+
         isAnimating = trailStart != nil && trailEnd != nil
+            || trailFadeStartedAt != nil
             || energy > 0
             || !microGlows.isEmpty
             || !particles.isEmpty
@@ -153,6 +184,10 @@ public final class AfterglowView: NSView {
         guard hypot(dx, dy) > 0.5 else { return }
 
         let halfWidth = TrailGeometry.trailLineWidth / 2
+
+        // 渐变淡出：整条轨迹（含描边、头部微光）统一乘 alpha。
+        ctx.saveGState()
+        ctx.setAlpha(trailAlpha)
 
         // 1A：暗底描边（比线宽多 2pt）
         ctx.saveGState()
@@ -185,6 +220,7 @@ public final class AfterglowView: NSView {
                color: theme.outlineColor.withAlphaComponent(0.45), in: ctx)
         radial(center: end, radius: 9,
                color: theme.glow.withAlphaComponent(0.5), in: ctx)
+        ctx.restoreGState()
     }
 
     /// 细长四边形 + 两端圆帽，构成一条胶囊路径。
@@ -430,5 +466,15 @@ public final class AfterglowView: NSView {
             spin: Double.random(in: -1.2...1.2),
             phase: Double.random(in: 0...(2 * .pi))
         )
+    }
+}
+
+/// 轨迹消散纯函数：约 0.4 秒线性 alpha 衰减，到点归零后隐藏，不再突然消失。
+public enum TrailFade {
+    public static let duration: TimeInterval = 0.4
+
+    public static func alpha(elapsed: TimeInterval, duration: TimeInterval = Self.duration) -> CGFloat {
+        guard duration > 0, elapsed >= 0 else { return elapsed < 0 ? 1 : 0 }
+        return CGFloat(max(0, 1 - elapsed / duration))
     }
 }

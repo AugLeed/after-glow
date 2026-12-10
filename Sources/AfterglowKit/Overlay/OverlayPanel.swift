@@ -37,7 +37,7 @@ public final class OverlayPanel: NSPanel {
         let left = TrailGeometry.clamp(
             axRect.minX - 4, min: screen.minX, max: screen.maxX - viewportWidth
         )
-        let axTop = axRect.maxY + 3
+        let axTop = axRect.maxY + TrailGeometry.caretLineGap
         let appKitY = screen.maxY - axTop - viewportHeight
         setFrame(
             NSRect(x: left, y: appKitY, width: viewportWidth, height: viewportHeight),
@@ -50,7 +50,7 @@ public final class OverlayPanel: NSPanel {
     public func place(
         spanningFrom startRect: CGRect,
         to endRect: CGRect,
-        source: CaretSource = .selectedRangeBounds
+        source: CaretSource = .directCaret
     ) -> TrailGeometry.PanelGeometry {
         place(
             spanningFrom: TrailGeometry.anchor(for: startRect, source: source),

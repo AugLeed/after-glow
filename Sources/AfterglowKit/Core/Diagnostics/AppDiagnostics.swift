@@ -1,6 +1,12 @@
 import Combine
 import Foundation
 
+/// 提醒气泡落点（纯枚举，供真机判断贴光标 / 贴鼠标两种场景）。
+public enum ReminderAnchorKind: String, Codable, CaseIterable, Equatable, Sendable {
+    case caret
+    case mouse
+}
+
 /// 内存态诊断汇总：只暴露状态枚举与计数，不含键位、时间戳、坐标、文本、
 /// bundle id，也不落盘、不联网。应用重启即清空。
 public final class AppDiagnostics: ObservableObject {
@@ -11,6 +17,8 @@ public final class AppDiagnostics: ObservableObject {
     @Published public private(set) var caret = CaretDiagnostics()
     @Published public private(set) var audio = AudioStatus.idle
     @Published public private(set) var audioCounters = AudioCounters()
+    /// 提醒气泡两种落点的触发计数（有键入贴光标 / 无键入贴鼠标）。
+    @Published public private(set) var reminderAnchors: [ReminderAnchorKind: Int] = [:]
 
     public init() {}
 
@@ -22,6 +30,7 @@ public final class AppDiagnostics: ObservableObject {
         caretSources = [:]
         audio = .idle
         audioCounters = AudioCounters()
+        reminderAnchors = [:]
     }
 
     public func updatePermission(_ state: PermissionState) {
@@ -39,6 +48,10 @@ public final class AppDiagnostics: ObservableObject {
     public func updateCaret(_ diagnostics: CaretDiagnostics) {
         caret = diagnostics
         caretSources = diagnostics.successes
+    }
+
+    public func recordReminderAnchor(_ kind: ReminderAnchorKind) {
+        reminderAnchors[kind, default: 0] += 1
     }
 
     public func updateAudio(_ status: AudioStatus, counters: AudioCounters) {
@@ -66,9 +79,17 @@ public final class AppDiagnostics: ObservableObject {
         ]
         result["caretLastUsed"] = caret.lastUsed.rawValue
         result["caretNilRects"] = String(caret.nilRectCount)
+        result["caretElectronActivations"] = String(caret.electronActivations)
+        result["caretElectronWebAreaSeen"] = String(caret.electronWebAreaSeen)
         for source in CaretSource.allCases {
             result["caret.\(source.rawValue)"] = String(caretSources[source] ?? 0)
             result["caretAttempts.\(source.rawValue)"] = String(caret.attempts[source] ?? 0)
+        }
+        for reason in CaretFailureReason.allCases {
+            result["caretFailure.\(reason.rawValue)"] = String(caret.failures[reason] ?? 0)
+        }
+        for kind in ReminderAnchorKind.allCases {
+            result["reminderAnchor.\(kind.rawValue)"] = String(reminderAnchors[kind] ?? 0)
         }
         return result
     }
