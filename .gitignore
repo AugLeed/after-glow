@@ -37,3 +37,7 @@ Carthage/
 *.swp
 *~
 Thumbs.db
+
+# Build artifacts
+Afterglow.app/
+*.zip

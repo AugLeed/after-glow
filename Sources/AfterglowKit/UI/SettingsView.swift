@@ -1,0 +1,284 @@
+import SwiftUI
+
+public struct SettingsView: View {
+    @ObservedObject public var settings: AppSettings
+    private let coordinator: AfterglowCoordinator
+    @State private var newReminderName: String = ""
+
+    public init(settings: AppSettings, coordinator: AfterglowCoordinator) {
+        self.settings = settings
+        self.coordinator = coordinator
+    }
+
+    public var body: some View {
+        TabView {
+            appearanceTab
+                .tabItem { Label("外观", systemImage: "paintbrush") }
+            soundTab
+                .tabItem { Label("声音", systemImage: "speaker.wave.2") }
+            reminderTab
+                .tabItem { Label("提醒", systemImage: "bell") }
+            privacyTab
+                .tabItem { Label("隐私", systemImage: "hand.raised") }
+        }
+        .frame(width: 540, height: 480)
+    }
+
+    // MARK: - 外观
+
+    private var appearanceTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                sectionTitle("余韵主题", subtitle: "低饱和、半透明，只在光标旁轻轻回应")
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150))], spacing: 10) {
+                    ForEach(ThemeID.allCases) { theme in
+                        Button {
+                            settings.selectedTheme = theme
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Circle()
+                                        .fill(themeColor(theme))
+                                        .frame(width: 12, height: 12)
+                                    Text(theme.displayName)
+                                        .fontWeight(settings.selectedTheme == theme ? .semibold : .regular)
+                                }
+                                Text(theme.englishName).font(.caption).foregroundColor(.secondary)
+                                Text(theme.mood).font(.caption2).foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(settings.selectedTheme == theme
+                                          ? Color.accentColor.opacity(0.12)
+                                          : Color.secondary.opacity(0.06))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Divider()
+
+                sliderRow(
+                    title: "余韵条长度",
+                    value: Binding(
+                        get: { settings.barLength },
+                        set: { settings.barLength = $0 }
+                    ),
+                    range: 48...160,
+                    format: { "\(Int($0)) pt" }
+                )
+                sliderRow(
+                    title: "停手休眠",
+                    value: Binding(
+                        get: { settings.idleSleepSeconds },
+                        set: { settings.idleSleepSeconds = $0 }
+                    ),
+                    range: 1...10,
+                    format: { String(format: "%.1f 秒", $0) }
+                )
+                Text("停手约 3 秒后动效收束，CPU 占用回到近 0。")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            .padding(20)
+        }
+    }
+
+    // MARK: - 声音
+
+    private var soundTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                sectionTitle("敲击音效", subtitle: "实时合成，短、轻、默认低音量")
+                ForEach(SoundID.allCases) { sound in
+                    HStack {
+                        Button {
+                            settings.selectedSound = sound
+                            coordinator.previewSound(sound)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: settings.selectedSound == sound
+                                      ? "checkmark.circle.fill" : "circle")
+                                VStack(alignment: .leading) {
+                                    Text("\(sound.displayName)  ·  \(sound.englishName)")
+                                    Text(sound.mood).font(.caption).foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                        Button("试听") { coordinator.previewSound(sound) }
+                            .buttonStyle(.borderless)
+                    }
+                }
+
+                Divider()
+                sliderRow(
+                    title: "音量",
+                    value: Binding(
+                        get: { settings.volume },
+                        set: { settings.volume = $0 }
+                    ),
+                    range: 0...1,
+                    format: { String(format: "%d%%", Int($0 * 100)) }
+                )
+                Toggle("全局静音", isOn: $settings.isMuted)
+                Text("长按同一键不重复触发；不做任何突兀高频或持续音。")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            .padding(20)
+        }
+    }
+
+    // MARK: - 提醒
+
+    private var reminderTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                sectionTitle("定时提醒", subtitle: "浅浅一挥而过，2–3 秒自散，不弹窗不抢焦点")
+                Toggle("启用提醒", isOn: $settings.reminderMasterEnabled)
+
+                ForEach($settings.reminders) { $task in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Image(systemName: task.symbol)
+                            TextField("提醒名称", text: $task.name)
+                                .textFieldStyle(.roundedBorder)
+                            Toggle("", isOn: $task.isEnabled)
+                                .labelsHidden()
+                        }
+                        HStack {
+                            Picker("频度", selection: Binding(
+                                get: { task.intervalMinutes },
+                                set: { task.intervalMinutes = $0 }
+                            )) {
+                                Text("15 分钟").tag(15)
+                                Text("30 分钟").tag(30)
+                                Text("45 分钟").tag(45)
+                                Text("60 分钟").tag(60)
+                                Text("90 分钟").tag(90)
+                            }
+                            .pickerStyle(.menu)
+                            Toggle("提示音", isOn: $task.playsSound)
+                            Spacer()
+                            Button(role: .destructive) {
+                                settings.reminders.removeAll { $0.id == task.id }
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.secondary.opacity(0.06))
+                    .cornerRadius(8)
+                }
+
+                HStack {
+                    TextField("新提醒名称，如「护眼」", text: $newReminderName)
+                        .textFieldStyle(.roundedBorder)
+                    Button("添加") {
+                        let name = newReminderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !name.isEmpty else { return }
+                        settings.reminders.append(ReminderTask(name: name, intervalMinutes: 45))
+                        newReminderName = ""
+                    }
+                }
+
+                Divider()
+                sliderRow(
+                    title: "离开判定",
+                    value: Binding(
+                        get: { settings.reminderIdleThresholdSeconds },
+                        set: { settings.reminderIdleThresholdSeconds = $0 }
+                    ),
+                    range: 30...300,
+                    format: { "\(Int($0)) 秒" }
+                )
+                Text("全屏、演示、密码框、锁屏与离开状态不触发，也不补发。")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            .padding(20)
+        }
+    }
+
+    // MARK: - 隐私
+
+    private var privacyTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                sectionTitle("隐私红线", subtitle: "看得见的克制，也是可以审计的实现")
+                HStack {
+                    Image(systemName: AfterglowCoordinator.isAccessibilityGranted
+                          ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                    Text(AfterglowCoordinator.isAccessibilityGranted
+                         ? "辅助功能权限已授予" : "尚未授予辅助功能权限")
+                }
+                Button("打开系统设置 · 辅助功能") {
+                    AfterglowCoordinator.requestAccessibilityPermission()
+                }
+
+                Divider()
+                Text("今日击键数").font(.headline)
+                Text("\(coordinator.todayKeystrokes)")
+                    .font(.system(size: 40, weight: .light, design: .rounded))
+
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    privacyLine("只监听键盘事件，不读取、不记录、不上传任何输入文字内容。")
+                    privacyLine("反馈只来自键位与节奏；实现里没有任何取字符的 API 调用。")
+                    privacyLine("击键计数仅存本地，文件位于 ~/Library/Application Support/Afterglow/。")
+                    privacyLine("敏感场景（密码框/全屏/演示/锁屏）自动隐身；空闲超过阈值不触发提醒。")
+                    privacyLine("无联网、无账号、无遥测；源码公开可审计。")
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    // MARK: - 复用组件
+
+    private func sectionTitle(_ title: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.headline)
+            Text(subtitle).font(.caption).foregroundColor(.secondary)
+        }
+    }
+
+    private func sliderRow(
+        title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        format: @escaping (Double) -> String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(format(value.wrappedValue))
+                    .foregroundColor(.secondary)
+                    .font(.caption)
+            }
+            Slider(value: value, in: range)
+        }
+    }
+
+    private func privacyLine(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "checkmark.circle").foregroundColor(.green)
+            Text(text).font(.caption)
+        }
+    }
+
+    private func themeColor(_ theme: ThemeID) -> Color {
+        switch theme {
+        case .floral: return Color(red: 0.96, green: 0.72, blue: 0.78)
+        case .koi: return Color(red: 0.90, green: 0.62, blue: 0.30)
+        case .vine: return Color(red: 0.48, green: 0.70, blue: 0.50)
+        case .firefly: return Color(red: 0.98, green: 0.80, blue: 0.42)
+        case .snowtrace: return Color(red: 0.86, green: 0.92, blue: 0.98)
+        }
+    }
+}
