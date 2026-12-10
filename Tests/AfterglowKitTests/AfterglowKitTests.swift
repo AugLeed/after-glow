@@ -953,6 +953,69 @@ final class AfterglowKitTests: XCTestCase {
         let settings = AppSettings(directory: temp)
         XCTAssertEqual(settings.bubbleDurationSeconds, 5.0)
     }
+
+    // MARK: - v0.6.1 气泡面板尺寸 / 顶边不变量（两个已定位 bug 的回归）
+
+    func testV061BubblePanelSizeFitsFiveSlotsAndIsIndependentOfTrail() {
+        let size = TrailGeometry.bubblePanelSize
+        XCTAssertEqual(size.width, 260)
+        XCTAssertEqual(size.height, 140)
+        // 5 槽：最后一槽底边 = 锚点 y + 4×(行高+间距) + 行高，必须落在面板内。
+        let lastSlotBottom = TrailGeometry.caretBubbleAnchor.y
+            + 4 * (TrailGeometry.bubbleHeight + TrailGeometry.bubbleGap)
+            + TrailGeometry.bubbleHeight
+        XCTAssertLessThanOrEqual(lastSlotBottom, size.height)
+        // 宽度与轨迹面板解耦：固定 260，不随轨迹长度（trailLengthLimit 可达 320）变化。
+        XCTAssertEqual(size.width, TrailGeometry.mousePanelSize.width)
+        XCTAssertLessThan(size.width, TrailGeometry.trailLengthLimit)
+    }
+
+    func testV061BubbleWidthNeverExceedsPanel() {
+        let maxWidth = TrailGeometry.bubbleMaxWidth()
+        XCTAssertEqual(
+            maxWidth,
+            TrailGeometry.bubblePanelSize.width - TrailGeometry.caretBubbleAnchor.x - 4
+        )
+        // 超长文字被面板上限截住， Bubble 不会超出面板被裁。
+        XCTAssertEqual(TrailGeometry.bubbleWidth(textWidth: 10_000), maxWidth)
+        XCTAssertLessThanOrEqual(
+            TrailGeometry.caretBubbleAnchor.x + maxWidth + 4,
+            TrailGeometry.bubblePanelSize.width
+        )
+        // 短文字自适应。
+        XCTAssertEqual(TrailGeometry.bubbleWidth(textWidth: 40), 82)
+    }
+
+    func testV061CaretPanelOriginInvariantHoldsWithBubblePanelSize() {
+        let main = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let caret = CGRect(x: 100, y: 200, width: 0, height: 20)  // AX 下缘 y=220
+        let size = TrailGeometry.bubblePanelSize
+        let origin = BubbleFollow.caretPanelOrigin(
+            axRect: caret,
+            viewportWidth: size.width, viewportHeight: size.height,
+            screens: [main], fallback: main
+        )
+        // place(at:) 只改原点不改尺寸：面板顶边 = origin.y + size.height。
+        let panelTopAppKitY = origin.y + size.height
+        let caretBottomAppKitY = main.maxY - caret.maxY
+        XCTAssertEqual(caretBottomAppKitY - panelTopAppKitY, TrailGeometry.caretLineGap, accuracy: 1e-9)
+        // 顶边不得高于 caret 上缘（不压字符上半部）。
+        XCTAssertLessThanOrEqual(panelTopAppKitY, main.maxY - caret.minY)
+    }
+
+    func testV061CaretPanelOriginGuardsInvertedCaretRect() {
+        // 防御：某些来源 maxY 不是行底（甚至小于 minY），顶边也只能落在 caret 上缘之下。
+        let main = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let inverted = CGRect(x: 100, y: 200, width: 0, height: -20)  // maxY=180 < minY=200
+        let size = TrailGeometry.bubblePanelSize
+        let origin = BubbleFollow.caretPanelOrigin(
+            axRect: inverted,
+            viewportWidth: size.width, viewportHeight: size.height,
+            screens: [main], fallback: main
+        )
+        let panelTopAppKitY = origin.y + size.height
+        XCTAssertLessThanOrEqual(panelTopAppKitY, main.maxY - inverted.minY)
+    }
 }
 
 private final class FakeCaretProvider: CaretProviding {

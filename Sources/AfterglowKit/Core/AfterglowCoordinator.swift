@@ -319,7 +319,8 @@ public final class AfterglowCoordinator {
             caretRect: caret.rect,
             mouse: NSEvent.mouseLocation
         )
-        let size = panel.frame.size
+        // v0.6.1：气泡尺寸与窄轨迹面板解耦；origin 与 place(at:) 必须共用同一尺寸。
+        let size = TrailGeometry.bubblePanelSize
         let kind: BubbleAnchorKind
         let target: CGPoint
         switch anchor {
@@ -358,6 +359,8 @@ public final class AfterglowCoordinator {
         bubbleAnchors[item.id] = kind
         // 只有新气泡成为队首时才重置跟随状态；后续槽位沿用队首的 panel 跟随。
         if view.bubbleQueue.items.count == 1 {
+            // v0.6.1：第一条入队即切到气泡专用尺寸，避免沿用窄轨迹宽度裁掉气泡。
+            panel.ensureBubbleSize()
             bubbleFollow = BubbleFollowState(
                 id: item.id, anchor: kind,
                 lastTarget: target, lastApplyAt: now,
@@ -372,7 +375,9 @@ public final class AfterglowCoordinator {
     /// 气泡存活期间的当前目标位置（AppKit 全局坐标，左下原点）。
     /// caret 一路实时重取会话光标 rect；mouse 一路用 NSEvent.mouseLocation，绝不翻 Y。
     private func bubbleTarget(for kind: BubbleAnchorKind, now: TimeInterval) -> CGPoint? {
-        let size = panel.frame.size
+        // v0.6.1：跟随目标与 applyReminder / place(at:) 统一用 bubblePanelSize，
+        // 保证面板顶边恒等于 screen.maxY - (caret 下缘 + gap)，不被轨迹高度带偏。
+        let size = TrailGeometry.bubblePanelSize
         switch kind {
         case .mouse:
             return BubbleFollow.mousePanelOrigin(
@@ -394,11 +399,15 @@ public final class AfterglowCoordinator {
     /// renderTick 中唯一写 panel 位置的地方：只跟随队首，槽位 1–4 在 view 内相对锚点错开。
     private func followBubble(now: TimeInterval) {
         guard let head = view.bubbleQueue.items.first else {
+            // v0.6.1：气泡队列清空，恢复轨迹尺寸模式；下一次 place(spanningFrom:) 写完整 frame。
+            panel.clearBubbleSize()
             bubbleFollow = nil
             return
         }
         if bubbleFollow?.id != head.id {
             // 新队首顶上：沿用 v0.4 跟随，但重置平滑历史，避免从上一个气泡位置闪跳。
+            // v0.6.1：确保面板已切到气泡尺寸（applyReminder 已切过则此处为幂等空操作）。
+            panel.ensureBubbleSize()
             bubbleFollow = BubbleFollowState(
                 id: head.id,
                 anchor: bubbleAnchors[head.id] ?? .mouse,

@@ -40,6 +40,23 @@ public enum TrailGeometry {
     public static let caretBubbleAnchor = CGPoint(x: 4, y: 36)
     public static let mouseBubbleAnchor = CGPoint(x: 4, y: 4)
 
+    /// v0.6.1 气泡专用面板尺寸：与窄轨迹面板解耦，保证 5 槽气泡完整可见。
+    /// 高度 = caretBubbleAnchor.y(36) + 5×(bubbleHeight 18 + bubbleGap 2) + 余量 4 = 140。
+    public static let bubblePanelSize = CGSize(
+        width: 260,
+        height: caretBubbleAnchor.y + 5 * (bubbleHeight + bubbleGap) + 4
+    )
+
+    /// 气泡绘制宽度上限：不得超过面板宽扣除左锚点与右边距，否则会被 panel 边界裁掉。
+    public static func bubbleMaxWidth(anchorX: CGFloat = caretBubbleAnchor.x) -> CGFloat {
+        bubblePanelSize.width - anchorX - 4
+    }
+
+    /// 气泡绘制宽度：文字自适应，但绝不超面板上限。
+    public static func bubbleWidth(textWidth: CGFloat) -> CGFloat {
+        min(bubbleMaxWidth(), textWidth + 42)
+    }
+
     public struct PanelGeometry {
         public let axFrame: CGRect
         public let appKitFrame: CGRect
@@ -341,7 +358,9 @@ public enum BubbleFollow {
         let left = TrailGeometry.clamp(
             axRect.minX - 4, min: screen.minX, max: screen.maxX - viewportWidth
         )
-        let axTop = axRect.maxY + TrailGeometry.caretLineGap
+        // v0.6.1 防御：某些来源（frame/marker）的 maxY 语义可能不是行底；取较大者，
+        // 保证面板顶边不高于 caret rect.minY，绝不压到字符上半部。
+        let axTop = max(axRect.maxY, axRect.minY) + TrailGeometry.caretLineGap
         return CGPoint(
             x: left,
             y: screen.maxY - axTop - viewportHeight

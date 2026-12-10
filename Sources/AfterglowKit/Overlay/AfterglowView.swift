@@ -424,7 +424,8 @@ public final class AfterglowView: NSView {
 
         let font = NSFont.systemFont(ofSize: 11, weight: .medium)
         let textWidth = NSString(string: item.title).size(withAttributes: [.font: font]).width
-        let width = min(248, textWidth + 42)
+        // v0.6.1：宽度上限由 bubblePanelSize 推导，绝不超出面板被裁掉。
+        let width = TrailGeometry.bubbleWidth(textWidth: textWidth)
         // 队列按槽位向下错开，不重叠；队首贴锚点，后面依次补齐。
         let y = bubbleAnchor.y + CGFloat(slot) * (TrailGeometry.bubbleHeight + TrailGeometry.bubbleGap)
         let rect = NSRect(

@@ -5,6 +5,10 @@ import AppKit
 /// - .nonactivatingPanel：不抢焦点
 /// - clear background + isOpaque false：只画该画的微光
 public final class OverlayPanel: NSPanel {
+    /// v0.6.1 当前是否处于气泡专用尺寸模式（bubblePanelSize）。
+    /// 记录模式，避免 followBubble 每帧 setFrame 抖动。
+    public private(set) var usesBubbleSize = false
+
     public init() {
         super.init(
             contentRect: NSRect(
@@ -43,6 +47,24 @@ public final class OverlayPanel: NSPanel {
         setFrame(NSRect(x: left, y: bottom, width: size.width, height: size.height), display: true)
     }
 
+    /// v0.6.1 气泡出现时切到专用尺寸：保留当前原点，只改 size；已是该模式则不动。
+    public func ensureBubbleSize() {
+        guard !usesBubbleSize else { return }
+        var f = frame
+        f.size = TrailGeometry.bubblePanelSize
+        setFrame(f, display: true)
+        usesBubbleSize = true
+    }
+
+    /// v0.6.1 气泡清空后恢复默认轨迹尺寸；下一次 place(spanningFrom:to:) 会写完整 frame。
+    public func clearBubbleSize() {
+        guard usesBubbleSize else { return }
+        var f = frame
+        f.size = CGSize(width: 260, height: TrailGeometry.panelHeight)
+        setFrame(f, display: true)
+        usesBubbleSize = false
+    }
+
     /// 原方法保留：AX 坐标原点在左上，AppKit 窗口坐标原点在左下，这里做转换。
     public func place(belowCaret axRect: CGRect, viewportWidth: CGFloat, viewportHeight: CGFloat) {
         let origin = BubbleFollow.caretPanelOrigin(
@@ -56,6 +78,7 @@ public final class OverlayPanel: NSPanel {
             NSRect(x: origin.x, y: origin.y, width: viewportWidth, height: viewportHeight),
             display: true
         )
+        usesBubbleSize = false
     }
 
     /// 方案清单的 rect 入口：两个 AX rect 经 `TrailGeometry.anchor` 归一后走锚点实现。
@@ -82,6 +105,7 @@ public final class OverlayPanel: NSPanel {
         )
         let geometry = TrailGeometry.trailGeometry(start: start, end: end, in: screen)
         setFrame(geometry.appKitFrame, display: true)
+        usesBubbleSize = false
         return geometry
     }
 
@@ -98,5 +122,6 @@ public final class OverlayPanel: NSPanel {
             size: CGSize(width: viewportWidth, height: viewportHeight)
         )
         setFrame(frame, display: true)
+        usesBubbleSize = false
     }
 }
