@@ -52,6 +52,8 @@ public final class AppSettings: ObservableObject {
     }
 
     private let fileURL: URL
+    private let persistQueue = DispatchQueue(label: "com.afterglow.settings.persist", qos: .utility)
+    private var persistWork: DispatchWorkItem?
     private var isLoading = true
 
     public init(directory: URL? = nil) {
@@ -84,9 +86,66 @@ public final class AppSettings: ObservableObject {
         self.isLoading = false
     }
 
+    // MARK: - 提醒模型层单一写入口
+    //
+    // 视图不得自行 append / removeAll 这个 @Published 数组；结构变更统一走
+    // 这里，并由调用方延后到主线程下一拍执行，避开 ForEach 迭代中同步改数组
+    // 造成的 SwiftUI 重入崩溃。字段编辑也通过 `updateReminder(_:)` 写回。
+
+    /// 提醒条数上限（防止误操作堆积；模型层统一校验）。
+    public static let maxReminderCount = 12
+
+    @discardableResult
+    public func addReminder(name: String) -> ReminderTask? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, reminders.count < Self.maxReminderCount else { return nil }
+        let task = ReminderTask(name: trimmed)
+        reminders.append(task)
+        return task
+    }
+
+    public func removeReminder(id: String) {
+        reminders.removeAll { $0.id == id }
+    }
+
+    public func updateReminder(_ task: ReminderTask) {
+        guard let index = reminders.firstIndex(where: { $0.id == task.id }) else { return }
+        reminders[index] = task
+    }
+
+    /// 应用退出前把防抖未落盘的更改同步写回（退出时唯一一次主线程写）。
+    public func flush() {
+        guard !isLoading else { return }
+        persistWork?.cancel()
+        persistWork = nil
+        writeSettings()
+    }
+
+    // MARK: - 持久化
+
     private func persist() {
         guard !isLoading else { return }
-        let snapshot = SettingsSnapshot(
+        // 在主线程做值拷贝与编码，真正的文件写入放到串行后台队列并防抖，
+        // 避免快速编辑提醒名称时反复主线程 I/O 造成卡顿。
+        let snapshot = currentSnapshot()
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        persistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            try? data.write(to: self.fileURL, options: .atomic)
+        }
+        persistWork = work
+        persistQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    private func writeSettings() {
+        let snapshot = currentSnapshot()
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    private func currentSnapshot() -> SettingsSnapshot {
+        SettingsSnapshot(
             isEnabled: isEnabled,
             selectedTheme: selectedTheme,
             selectedSound: selectedSound,
@@ -99,7 +158,5 @@ public final class AppSettings: ObservableObject {
             sensitiveBundleIDs: sensitiveBundleIDs,
             reminderIdleThresholdSeconds: reminderIdleThresholdSeconds
         )
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? data.write(to: fileURL, options: .atomic)
     }
 }

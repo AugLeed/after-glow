@@ -109,4 +109,145 @@ final class AfterglowKitTests: XCTestCase {
             lastFired: [a.id: now], suppressed: false, masterEnabled: true
         ).count, 1)
     }
+
+    // MARK: - 诊断白名单（本次修复新增）
+
+    func testDiagnosticsPayloadContainsOnlyStatesAndCounts() {
+        let diagnostics = AppDiagnostics()
+        diagnostics.updatePermission(.ready)
+        diagnostics.updateTap(TapDiagnostics())
+        diagnostics.recordCaretSource(.selectedRangeBounds)
+        diagnostics.updateAudio(.ready, counters: AudioCounters())
+
+        let allowed = Set(
+            PermissionState.allCases.map(\.rawValue)
+                + TapState.allCases.map(\.rawValue)
+                + CaretSource.allCases.map(\.rawValue)
+                + AudioFailure.allCases.map(\.rawValue)
+                + ["idle", "preparing", "ready", "degraded", "-"]
+        )
+
+        for (key, value) in diagnostics.payload() {
+            if Int(value) != nil { continue } // 纯计数
+            XCTAssertTrue(
+                allowed.contains(value),
+                "诊断载荷出现非白名单值，疑似内容泄漏：\(key)=\(value)"
+            )
+        }
+    }
+
+    func testTapHealthDetectsSilentTapOnlyWithRecentSystemActivity() {
+        XCTAssertEqual(
+            TapHealth.evaluate(eventsObservedDelta: 0, systemIdleSeconds: 0.5, tapEnabled: true),
+            .noEventsDetected
+        )
+        // 用户离开（系统长时间无键盘活动）不应误报。
+        XCTAssertNil(TapHealth.evaluate(eventsObservedDelta: 0, systemIdleSeconds: 30, tapEnabled: true))
+        XCTAssertEqual(
+            TapHealth.evaluate(eventsObservedDelta: 0, systemIdleSeconds: 0.5, tapEnabled: false),
+            .disabledBySystem
+        )
+        XCTAssertNil(TapHealth.evaluate(eventsObservedDelta: 2, systemIdleSeconds: 0.5, tapEnabled: true))
+    }
+
+    // MARK: - 提醒模型层写入（本次修复新增）
+
+    func testReminderModelMutationsUseSingleWritePath() {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("afterglow-settings-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let settings = AppSettings(directory: temp)
+        let initial = settings.reminders.count
+
+        XCTAssertNil(settings.addReminder(name: "   "))
+        guard let added = settings.addReminder(name: "  护眼  ") else {
+            XCTFail("addReminder failed")
+            return
+        }
+        XCTAssertEqual(added.name, "护眼")
+        XCTAssertEqual(settings.reminders.count, initial + 1)
+
+        var edited = added
+        edited.name = "改名"
+        settings.updateReminder(edited)
+        XCTAssertEqual(settings.reminders.first(where: { $0.id == added.id })?.name, "改名")
+
+        settings.removeReminder(id: added.id)
+        XCTAssertEqual(settings.reminders.count, initial)
+        XCTAssertNil(settings.reminders.first(where: { $0.id == added.id }))
+    }
+
+    func testReminderAddRemoveRegressionLoopAndCap() {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("afterglow-reminder-loop-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let settings = AppSettings(directory: temp)
+        let initial = settings.reminders.count
+
+        // 模拟设置页连点添加 / 删除 20 轮。
+        for i in 0..<20 {
+            guard let task = settings.addReminder(name: "提醒\(i)") else {
+                XCTFail("addReminder failed at \(i)")
+                return
+            }
+            XCTAssertEqual(settings.reminders.filter { $0.id == task.id }.count, 1)
+            settings.removeReminder(id: task.id)
+            settings.removeReminder(id: task.id) // 幂等
+        }
+        XCTAssertEqual(settings.reminders.count, initial)
+
+        // 上限校验。
+        for i in 0..<(AppSettings.maxReminderCount + 3) {
+            _ = settings.addReminder(name: "批量\(i)")
+        }
+        XCTAssertEqual(settings.reminders.count, AppSettings.maxReminderCount)
+    }
+
+    // MARK: - 纯函数（本次修复新增的可测性）
+
+    func testCaretResolverPicksFirstAvailableLayerAndStops() {
+        let provider = FakeCaretProvider(results: [
+            (.selectedRangeBounds, nil),
+            (.previousCharacterEdge, nil),
+            (.visibleRangeBounds, CGRect(x: 1, y: 2, width: 3, height: 4)),
+            (.focusedElementFrame, CGRect(x: 9, y: 9, width: 9, height: 9)),
+        ])
+        var attempts: [CaretSource] = []
+        let resolved = CaretResolver.firstAvailable(from: provider) { attempts.append($0) }
+        XCTAssertEqual(resolved?.source, .visibleRangeBounds)
+        XCTAssertEqual(resolved?.rect, CGRect(x: 1, y: 2, width: 3, height: 4))
+        XCTAssertEqual(attempts, [.selectedRangeBounds, .previousCharacterEdge, .visibleRangeBounds])
+
+        let allNil = FakeCaretProvider(results: [(.selectedRangeBounds, nil), (.ancestorFrame, nil)])
+        XCTAssertNil(CaretResolver.firstAvailable(from: allNil))
+    }
+
+    func testAudioDedupeSuppressesTooSoonRepeats() {
+        let now: TimeInterval = 100
+        XCTAssertTrue(AudioDedupe.shouldPlay(
+            lastPlayed: [:], now: now, sound: .dewdrop, minimumInterval: 0.07
+        ))
+        XCTAssertFalse(AudioDedupe.shouldPlay(
+            lastPlayed: [.dewdrop: now - 0.03], now: now, sound: .dewdrop, minimumInterval: 0.07
+        ))
+        XCTAssertTrue(AudioDedupe.shouldPlay(
+            lastPlayed: [.dewdrop: now - 0.1], now: now, sound: .dewdrop, minimumInterval: 0.07
+        ))
+        XCTAssertTrue(AudioDedupe.shouldPlay(
+            lastPlayed: [.dewdrop: now - 0.01], now: now, sound: .chime, minimumInterval: 0.07
+        ))
+    }
+}
+
+private final class FakeCaretProvider: CaretProviding {
+    let results: [(CaretSource, CGRect?)]
+
+    init(results: [(CaretSource, CGRect?)]) {
+        self.results = results
+    }
+
+    func candidates() -> [(source: CaretSource, resolve: () -> CGRect?)] {
+        results.map { source, rect in (source: source, resolve: { rect }) }
+    }
 }

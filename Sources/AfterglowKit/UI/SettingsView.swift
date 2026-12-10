@@ -1,13 +1,18 @@
+import AppKit
 import SwiftUI
 
 public struct SettingsView: View {
     @ObservedObject public var settings: AppSettings
+    @ObservedObject public var permissions: PermissionCoordinator
+    @ObservedObject public var diagnostics: AppDiagnostics
     private let coordinator: AfterglowCoordinator
     @State private var newReminderName: String = ""
 
     public init(settings: AppSettings, coordinator: AfterglowCoordinator) {
         self.settings = settings
         self.coordinator = coordinator
+        self.permissions = coordinator.permissions
+        self.diagnostics = coordinator.diagnostics
     }
 
     public var body: some View {
@@ -125,10 +130,29 @@ public struct SettingsView: View {
                     format: { String(format: "%d%%", Int($0 * 100)) }
                 )
                 Toggle("全局静音", isOn: $settings.isMuted)
+                Text(audioStatusText)
+                    .font(.caption).foregroundColor(.secondary)
+                if case .degraded = diagnostics.audio {
+                    Button("重试音频") { coordinator.retryAudio() }
+                        .buttonStyle(.borderless)
+                }
                 Text("长按同一键不重复触发；不做任何突兀高频或持续音。")
                     .font(.caption).foregroundColor(.secondary)
             }
             .padding(20)
+        }
+    }
+
+    private var audioStatusText: String {
+        switch diagnostics.audio {
+        case .idle: return "声音：待准备"
+        case .preparing: return "声音：准备中…"
+        case .ready: return "声音：就绪"
+        case .degraded(let reason):
+            switch reason {
+            case .engineStartFailed: return "声音暂不可用：音频设备忙，可稍后重试"
+            case .configurationChange: return "音频设备已变化，正在重新配置…"
+            }
         }
     }
 
@@ -140,40 +164,22 @@ public struct SettingsView: View {
                 sectionTitle("定时提醒", subtitle: "浅浅一挥而过，2–3 秒自散，不弹窗不抢焦点")
                 Toggle("启用提醒", isOn: $settings.reminderMasterEnabled)
 
-                ForEach($settings.reminders) { $task in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Image(systemName: task.symbol)
-                            TextField("提醒名称", text: $task.name)
-                                .textFieldStyle(.roundedBorder)
-                            Toggle("", isOn: $task.isEnabled)
-                                .labelsHidden()
-                        }
-                        HStack {
-                            Picker("频度", selection: Binding(
-                                get: { task.intervalMinutes },
-                                set: { task.intervalMinutes = $0 }
-                            )) {
-                                Text("15 分钟").tag(15)
-                                Text("30 分钟").tag(30)
-                                Text("45 分钟").tag(45)
-                                Text("60 分钟").tag(60)
-                                Text("90 分钟").tag(90)
+                // 值式 ForEach + 按 id 的逐行绑定：不再用 $settings.reminders 的下标绑定，
+                // 避免迭代中修改数组导致绑定失效 / SwiftUI 重入崩溃。
+                ForEach(settings.reminders, id: \.id) { task in
+                    ReminderRow(
+                        task: Binding(
+                            get: { settings.reminders.first(where: { $0.id == task.id }) ?? task },
+                            set: { settings.updateReminder($0) }
+                        ),
+                        onDelete: {
+                            // 结构变更延后一拍，避开当前 SwiftUI 更新周期。
+                            let id = task.id
+                            DispatchQueue.main.async {
+                                settings.removeReminder(id: id)
                             }
-                            .pickerStyle(.menu)
-                            Toggle("提示音", isOn: $task.playsSound)
-                            Spacer()
-                            Button(role: .destructive) {
-                                settings.reminders.removeAll { $0.id == task.id }
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
-                            .buttonStyle(.borderless)
                         }
-                    }
-                    .padding(10)
-                    .background(Color.secondary.opacity(0.06))
-                    .cornerRadius(8)
+                    )
                 }
 
                 HStack {
@@ -182,8 +188,10 @@ public struct SettingsView: View {
                     Button("添加") {
                         let name = newReminderName.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !name.isEmpty else { return }
-                        settings.reminders.append(ReminderTask(name: name, intervalMinutes: 45))
                         newReminderName = ""
+                        DispatchQueue.main.async {
+                            _ = settings.addReminder(name: name)
+                        }
                     }
                 }
 
@@ -211,14 +219,30 @@ public struct SettingsView: View {
             VStack(alignment: .leading, spacing: 16) {
                 sectionTitle("隐私红线", subtitle: "看得见的克制，也是可以审计的实现")
                 HStack {
-                    Image(systemName: AfterglowCoordinator.isAccessibilityGranted
+                    Image(systemName: PermissionCoordinator.isAccessibilityGranted
                           ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                    Text(AfterglowCoordinator.isAccessibilityGranted
-                         ? "辅助功能权限已授予" : "尚未授予辅助功能权限")
+                    Text(PermissionCoordinator.isAccessibilityGranted
+                         ? "辅助功能：已授予" : "辅助功能：未授予")
                 }
                 Button("打开系统设置 · 辅助功能") {
-                    AfterglowCoordinator.requestAccessibilityPermission()
+                    permissions.requestAccessibility()
                 }
+
+                HStack {
+                    Image(systemName: PermissionCoordinator.isInputMonitoringGranted
+                          ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                    Text(PermissionCoordinator.isInputMonitoringGranted
+                         ? "输入监控：已授予"
+                         : "输入监控：未授予（需在系统设置添加本应用，可能需重启）")
+                }
+                Button("请求输入监控授权") {
+                    permissions.requestInputMonitoring()
+                }
+                Button("打开系统设置 · 输入监控") {
+                    permissions.openInputMonitoringSettings()
+                }
+                Text("当前权限状态：\(permissions.state.rawValue)")
+                    .font(.caption).foregroundColor(.secondary)
 
                 Divider()
                 Text("今日击键数").font(.headline)
@@ -232,6 +256,26 @@ public struct SettingsView: View {
                     privacyLine("击键计数仅存本地，文件位于 ~/Library/Application Support/Afterglow/。")
                     privacyLine("敏感场景（密码框/全屏/演示/锁屏）自动隐身；空闲超过阈值不触发提醒。")
                     privacyLine("无联网、无账号、无遥测；源码公开可审计。")
+                }
+
+                Divider()
+                DisclosureGroup("诊断（仅状态计数，不含输入内容）") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(diagnostics.summary())
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                        HStack {
+                            Button("复制诊断信息") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(diagnostics.summary(), forType: .string)
+                            }
+                            Button("清零诊断") {
+                                coordinator.resetDiagnostics()
+                            }
+                        }
+                        Text("诊断只在内存中，不落盘、不上传，重启后清零。")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
                 }
             }
             .padding(20)
@@ -280,5 +324,44 @@ public struct SettingsView: View {
         case .firefly: return Color(red: 0.98, green: 0.80, blue: 0.42)
         case .snowtrace: return Color(red: 0.86, green: 0.92, blue: 0.98)
         }
+    }
+}
+
+/// 单条提醒：字段编辑直接作用于按 id 生成的绑定；删除走外部延后闭包。
+private struct ReminderRow: View {
+    @Binding var task: ReminderTask
+    let onDelete: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: task.symbol)
+                TextField("提醒名称", text: $task.name)
+                    .textFieldStyle(.roundedBorder)
+                Toggle("", isOn: $task.isEnabled)
+                    .labelsHidden()
+            }
+            HStack {
+                Picker("频度", selection: $task.intervalMinutes) {
+                    Text("15 分钟").tag(15)
+                    Text("30 分钟").tag(30)
+                    Text("45 分钟").tag(45)
+                    Text("60 分钟").tag(60)
+                    Text("90 分钟").tag(90)
+                }
+                .pickerStyle(.menu)
+                Toggle("提示音", isOn: $task.playsSound)
+                Spacer()
+                Button(role: .destructive) {
+                    onDelete()
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(10)
+        .background(Color.secondary.opacity(0.06))
+        .cornerRadius(8)
     }
 }

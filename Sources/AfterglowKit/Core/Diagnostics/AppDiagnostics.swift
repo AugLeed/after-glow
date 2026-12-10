@@ -1,0 +1,83 @@
+import Combine
+import Foundation
+
+/// 内存态诊断汇总：只暴露状态枚举与计数，不含键位、时间戳、坐标、文本、
+/// bundle id，也不落盘、不联网。应用重启即清空。
+public final class AppDiagnostics: ObservableObject {
+
+    @Published public private(set) var permission: PermissionState = .needsAccessibility
+    @Published public private(set) var tap = TapDiagnostics()
+    @Published public private(set) var caretSources: [CaretSource: Int] = [:]
+    @Published public private(set) var caret = CaretDiagnostics()
+    @Published public private(set) var audio = AudioStatus.idle
+    @Published public private(set) var audioCounters = AudioCounters()
+
+    public init() {}
+
+    /// 清零（仅诊断内存态，不影响功能状态）。
+    public func reset() {
+        permission = .needsAccessibility
+        tap = TapDiagnostics()
+        caret = CaretDiagnostics()
+        caretSources = [:]
+        audio = .idle
+        audioCounters = AudioCounters()
+    }
+
+    public func updatePermission(_ state: PermissionState) {
+        if permission != state { permission = state }
+    }
+
+    public func updateTap(_ diagnostics: TapDiagnostics) {
+        tap = diagnostics
+    }
+
+    public func recordCaretSource(_ source: CaretSource) {
+        caretSources[source, default: 0] += 1
+    }
+
+    public func updateCaret(_ diagnostics: CaretDiagnostics) {
+        caret = diagnostics
+        caretSources = diagnostics.successes
+    }
+
+    public func updateAudio(_ status: AudioStatus, counters: AudioCounters) {
+        audio = status
+        audioCounters = counters
+    }
+
+    /// 可被审查的扁平诊断载荷。所有 value 要么是白名单枚举 rawValue，
+    /// 要么是整数计数字符串——绝无输入内容派生的字符串。
+    public func payload() -> [String: String] {
+        var result: [String: String] = [
+            "permission": permission.rawValue,
+            "tapState": tap.state.rawValue,
+            "tapCreateFailures": String(tap.tapCreateFailures),
+            "tapDisabledByTimeout": String(tap.tapDisabledByTimeoutCount),
+            "tapDisabledByUserInput": String(tap.tapDisabledByUserInputCount),
+            "tapEventsObserved": String(tap.eventsObserved),
+            "tapReenables": String(tap.reenables),
+            "audioState": audio.stateRawValue,
+            "audioReason": audio.reasonRawValue ?? "-",
+            "audioStartAttempts": String(audioCounters.startAttempts),
+            "audioStartFailures": String(audioCounters.startFailures),
+            "audioConfigChanges": String(audioCounters.configChanges),
+            "audioPreviewDropped": String(audioCounters.previewDropped),
+        ]
+        result["caretLastUsed"] = caret.lastUsed.rawValue
+        result["caretNilRects"] = String(caret.nilRectCount)
+        for source in CaretSource.allCases {
+            result["caret.\(source.rawValue)"] = String(caretSources[source] ?? 0)
+            result["caretAttempts.\(source.rawValue)"] = String(caret.attempts[source] ?? 0)
+        }
+        return result
+    }
+
+    /// 供“复制诊断信息”按钮使用；稳定排序、纯状态与计数。
+    public func summary() -> String {
+        payload()
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "\n")
+    }
+}

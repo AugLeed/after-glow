@@ -72,6 +72,10 @@ public final class MenuBarController: NSObject {
         AfterglowCoordinator.requestAccessibilityPermission()
     }
 
+    @objc private func requestInputMonitoring() {
+        coordinator.requestInputMonitoring()
+    }
+
     @objc private func quit() {
         NSApp.terminate(nil)
     }
@@ -90,6 +94,16 @@ extension MenuBarController: NSMenuDelegate {
 
         let state = AfterglowCoordinator.isAccessibilityGranted ? "已授权" : "未授权 · 点此授权"
         menu.addItem(item("辅助功能权限：\(state)", #selector(requestPermission)))
+
+        let inputMonitoringGranted = PermissionCoordinator.isInputMonitoringGranted
+        let inputItem = item(
+            inputMonitoringGranted
+                ? "输入监控权限：已授权"
+                : "输入监控权限：未授权 · 点此授权",
+            #selector(requestInputMonitoring)
+        )
+        inputItem.isEnabled = !inputMonitoringGranted
+        menu.addItem(inputItem)
         menu.addItem(NSMenuItem.separator())
 
         menu.addItem(item(settings.isEnabled ? "暂停动效" : "恢复动效", #selector(toggleEnabled)))

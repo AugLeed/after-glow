@@ -13,8 +13,15 @@ public final class AfterglowCoordinator {
     private let sounds = SoundEngine()
     private let panel = OverlayPanel()
     private let view: AfterglowView
+
+    /// 权限状态与诊断（内存态，只含状态枚举与计数）。
+    public let permissions = PermissionCoordinator()
+    public let diagnostics = AppDiagnostics()
+
     private var reminderManager: ReminderManager!
     private var renderTimer: Timer?
+    private var permissionTimer: Timer?
+    private var activeObserver: NSObjectProtocol?
     private var cancellables: Set<AnyCancellable> = []
     private var started = false
     private var lastCaretSecure = false
@@ -29,6 +36,18 @@ public final class AfterglowCoordinator {
         privacy.sensitiveBundleIDs = Set(settings.sensitiveBundleIDs)
         sounds.setVolume(settings.volume)
         sounds.setMuted(settings.isMuted)
+
+        // 诊断聚合：只接状态/计数回调，不传任何键位、坐标或内容。
+        keyboard.onDiagnostics = { [weak self] snapshot in
+            self?.diagnostics.updateTap(snapshot)
+        }
+        // 只用诊断快照回调（其中 successes 已按来源计数），避免与 onCaretSource 重复计数。
+        caretLocator.onCaretDiagnostics = { [weak self] snapshot in
+            self?.diagnostics.updateCaret(snapshot)
+        }
+        sounds.statusHandler = { [weak self] status, counters in
+            self?.diagnostics.updateAudio(status, counters: counters)
+        }
 
         settings.$volume
             .sink { [weak self] in self?.sounds.setVolume($0) }
@@ -62,6 +81,15 @@ public final class AfterglowCoordinator {
             guard let self, !event.isAutoRepeat else { return }
             DispatchQueue.main.async { self.handleKey() }
         }
+
+        // TCC 授权常在应用运行时变更：回到前台或轮询时重查状态并重试。
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleBecameActive()
+        }
     }
 
     deinit {
@@ -70,21 +98,51 @@ public final class AfterglowCoordinator {
 
     public var todayKeystrokes: Int { keystrokes.todayCount() }
 
-    public func previewSound(_ sound: SoundID) {
-        sounds.play(sound)
+    public var permissionState: PermissionState { permissions.refresh() }
+
+    /// 供菜单 / 设置调用：请求输入监控并在就绪时立刻重试启动监听。
+    public func requestInputMonitoring() {
+        permissions.requestInputMonitoring()
+        handleBecameActive()
     }
 
-    public static var isAccessibilityGranted: Bool { PrivacyGuard.isAccessibilityGranted }
+    /// 试听走非阻塞入口：主线程不碰 AVAudioEngine。
+    public func previewSound(_ sound: SoundID) {
+        sounds.preview(sound)
+    }
+
+    public func retryAudio() {
+        sounds.restart()
+    }
+
+    /// 清零诊断计数（仅内存态），供电设置页按钮调用。
+    public func resetDiagnostics() {
+        keyboard.resetDiagnostics()
+        caretLocator.resetDiagnostics()
+        sounds.resetDiagnostics()
+        diagnostics.reset()
+    }
+
+    public static var isAccessibilityGranted: Bool {
+        PermissionCoordinator.isAccessibilityGranted
+    }
 
     @discardableResult
     public static func requestAccessibilityPermission() -> Bool {
-        PrivacyGuard.requestAccessibilityPermission(prompt: true)
+        PermissionCoordinator.requestAccessibilityPermission()
     }
 
     public func start() {
         guard !started else { return }
         started = true
-        _ = keyboard.start()
+        diagnostics.updatePermission(permissions.refresh())
+        retryStartIfReady()
+
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.pollPermissions()
+        }
+        RunLoop.main.add(permissionTimer!, forMode: .common)
+
         reminderManager.start()
     }
 
@@ -93,14 +151,48 @@ public final class AfterglowCoordinator {
         reminderManager.stop()
         renderTimer?.invalidate()
         renderTimer = nil
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+            self.activeObserver = nil
+        }
         panel.orderOut(nil)
         started = false
+    }
+
+    // MARK: - 权限与 tap 启动门禁
+
+    private func retryStartIfReady() {
+        let state = permissions.refresh()
+        diagnostics.updatePermission(state)
+        // tap 只有在辅助功能 + 输入监控都到位时才可能创建成功；否则保持停止，
+        // 状态与引导入口由菜单 / 设置展示。
+        guard state == .ready else { return }
+        keyboard.start()
+        diagnostics.updateTap(keyboard.currentDiagnostics)
+    }
+
+    private func pollPermissions() {
+        guard started else { return }
+        let state = permissions.refresh()
+        if state != diagnostics.permission {
+            diagnostics.updatePermission(state)
+        }
+        if state == .ready && !keyboard.isListening {
+            retryStartIfReady()
+        }
+    }
+
+    private func handleBecameActive() {
+        guard started else { return }
+        pollPermissions()
     }
 
     // MARK: - 敲击处理
 
     private func handleKey() {
-        guard settings.isEnabled, PrivacyGuard.isAccessibilityGranted else { return }
+        guard settings.isEnabled, PermissionCoordinator.isAccessibilityGranted else { return }
 
         // 本地计数：只加一，不记录键位/时间/内容。
         keystrokes.record()
