@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Test
+        # 具体 scheme / 构建命令待 Mac MVP 工程结构确定后补充
+        run: |
+          echo "Build and test steps pending Xcode project/scheme definition."
+          echo "Placeholder: xcodebuild -scheme Afterglow -destination 'platform=macOS' test"

@@ -1,0 +1,39 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode / Swift build
+build/
+DerivedData/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcuserstate
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+.swiftpm/
+.build/
+
+# CocoaPods / SPM
+Pods/
+Carthage/
+
+# IDE
+.idea/
+.vscode/
+
+# Logs & local state
+*.log
+.env
+.DS_Store
+
+# Temp / OS
+*.swp
+*~
+Thumbs.db
