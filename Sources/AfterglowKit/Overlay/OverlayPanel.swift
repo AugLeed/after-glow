@@ -27,20 +27,31 @@ public final class OverlayPanel: NSPanel {
         NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
     }
 
-    /// 原方法保留：AX 坐标原点在左上，AppKit 窗口坐标原点在左下，这里做转换。
-    public func place(belowCaret axRect: CGRect, viewportWidth: CGFloat, viewportHeight: CGFloat) {
+    /// v0.4 气泡跟随的唯一面板写入口：参数只接受 AppKit 全局坐标（左下原点、Y 向上）。
+    /// mouse 一路直接传 NSEvent.mouseLocation，不翻 Y；caret 一路在 BubbleFollow 内翻一次。
+    public func place(at appKitOrigin: CGPoint) {
         let screen = TrailGeometry.screenFrame(
-            containingAX: CGPoint(x: axRect.minX, y: axRect.midY),
+            containingAppKit: appKitOrigin,
             screens: NSScreen.screens.map(\.frame),
             fallback: fallbackScreenFrame
         )
-        let left = TrailGeometry.clamp(
-            axRect.minX - 4, min: screen.minX, max: screen.maxX - viewportWidth
+        let size = frame.size
+        let left = TrailGeometry.clamp(appKitOrigin.x, min: screen.minX, max: screen.maxX - size.width)
+        let bottom = TrailGeometry.clamp(appKitOrigin.y, min: screen.minY, max: screen.maxY - size.height)
+        setFrame(NSRect(x: left, y: bottom, width: size.width, height: size.height), display: true)
+    }
+
+    /// 原方法保留：AX 坐标原点在左上，AppKit 窗口坐标原点在左下，这里做转换。
+    public func place(belowCaret axRect: CGRect, viewportWidth: CGFloat, viewportHeight: CGFloat) {
+        let origin = BubbleFollow.caretPanelOrigin(
+            axRect: axRect,
+            viewportWidth: viewportWidth,
+            viewportHeight: viewportHeight,
+            screens: NSScreen.screens.map(\.frame),
+            fallback: fallbackScreenFrame
         )
-        let axTop = axRect.maxY + TrailGeometry.caretLineGap
-        let appKitY = screen.maxY - axTop - viewportHeight
         setFrame(
-            NSRect(x: left, y: appKitY, width: viewportWidth, height: viewportHeight),
+            NSRect(x: origin.x, y: origin.y, width: viewportWidth, height: viewportHeight),
             display: true
         )
     }
@@ -62,15 +73,12 @@ public final class OverlayPanel: NSPanel {
     /// 返回绘制用的面板局部坐标；调用方据此设置 AfterglowView 的轨迹层。
     @discardableResult
     public func place(spanningFrom start: CGPoint, to end: CGPoint) -> TrailGeometry.PanelGeometry {
-        let cappedEnd = TrailGeometry.capTrailEnd(
-            start: start, end: end, maxLength: TrailGeometry.trailLengthLimit
-        )
         let screen = TrailGeometry.screenFrame(
-            containingAX: cappedEnd,
+            containingAX: end,
             screens: NSScreen.screens.map(\.frame),
             fallback: fallbackScreenFrame
         )
-        let geometry = TrailGeometry.panelGeometry(start: start, end: cappedEnd, in: screen)
+        let geometry = TrailGeometry.trailGeometry(start: start, end: end, in: screen)
         setFrame(geometry.appKitFrame, display: true)
         return geometry
     }

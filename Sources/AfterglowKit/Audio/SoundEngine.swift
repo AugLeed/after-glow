@@ -39,28 +39,29 @@ public enum SoundID: String, Codable, CaseIterable, Identifiable {
 
     public var mood: String {
         switch self {
-        case .dewdrop: return "清透水滴，短促轻亮"
-        case .paperwhisper: return "纸张轻颤，极轻沙沙"
-        case .woodtap: return "温润木质轻叩，钝而短"
-        case .chime: return "极轻风铃单音"
-        case .bubble: return "圆润小泡一闪即破"
-        case .starlight: return "细碎星光，尾带回响"
+        case .dewdrop: return "清透轻盈，一滴落入水面的满足感"
+        case .paperwhisper: return "轻柔私密，纸张摩挲的细腻沙沙"
+        case .woodtap: return "温润扎实，指节轻敲木桌的短促质感"
+        case .chime: return "清脆空灵，一闪而过的明亮"
+        case .bubble: return "俏皮圆润，轻盈的一啵"
+        case .starlight: return "梦幻闪烁，星尘般的细腻"
         }
     }
 }
 
-/// 确定性伪噪声，便于测试复现；不是加密用途。
-private struct SeededNoise {
-    private var state: UInt64
-    init(seed: UInt64) { state = seed }
-    mutating func next() -> Float {
-        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-        return Float(Int64(bitPattern: state >> 1)) / Float(Int64.max) * 2 - 1
+/// 确定性伪噪声：按采样序号直接取值，无跨帧状态，便于测试复现；不是加密用途。
+private enum SeededNoise {
+    static func value(seed: UInt64, index: Int) -> Double {
+        var x = seed &+ UInt64(bitPattern: Int64(index)) &* 0x9E37_79B9_7F4A_7C15
+        x = (x ^ (x >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        x = (x ^ (x >> 27)) &* 0x94D0_49BB_1331_11EB
+        x ^= x >> 31
+        return Double(Int64(bitPattern: x >> 1)) / Double(Int64.max) * 2 - 1
     }
 }
 
-/// 6 套音效的纯函数合成器：输入样本序号，输出 [-1, 1] 的采样值。
-/// LCO-2 音效规格定稿后只需替换 `synthesize` 内的参数。
+/// 6 套音效的纯函数合成器（Apple 式反馈音：纯净波形、利落起音、指数衰减、首尾归零）。
+/// 参数逐字照搬红蝶 v0.4 音效规格（LCO-17 交付消息 1b646e7a）。
 public enum SoundSynthesis {
     public static let sampleRate: Int = 44_100
 
@@ -69,81 +70,281 @@ public enum SoundSynthesis {
         standardFormatWithSampleRate: Double(sampleRate), channels: 1
     )!
 
-    public static func duration(for sound: SoundID) -> Double {
-        switch sound {
-        case .dewdrop: return 0.085
-        case .paperwhisper: return 0.110
-        case .woodtap: return 0.095
-        case .chime: return 0.140
-        case .bubble: return 0.080
-        case .starlight: return 0.145
+    private static let twoPi = 2.0 * Double.pi
+
+    /// 每次触发从不同变体取一个：音高 ±3%、时长 ±10%，防重复触发的机械感。
+    public static let variantCount = 4
+
+    public static func pitchScale(variant: Int) -> Double {
+        switch variant {
+        case 1: return 0.97
+        case 2: return 1.03
+        case 3: return 1.01
+        default: return 1.0
         }
     }
 
-    /// t 单位为秒，返回已限制幅度的采样值。所有音效峰值约 0.25（默认低音量）。
-    public static func sample(_ sound: SoundID, at t: Double, seed: UInt64 = 0x5EED) -> Float {
-        let twoPi = 2.0 * Double.pi
-        var noise = SeededNoise(seed: seed)
+    public static func durationScale(variant: Int) -> Double {
+        switch variant {
+        case 1: return 1.10
+        case 2: return 0.90
+        case 3: return 1.05
+        default: return 1.0
+        }
+    }
 
-        let value: Double
+    /// 单个分音：起始/终止频率（相等即定频）、滑音时长、幅度、错开触发、独立衰减常数。
+    private struct Partial {
+        let f0: Double
+        let f1: Double
+        let glide: Double
+        let amplitude: Double
+        let onset: Double
+        let tau: Double
+
+        init(
+            _ f0: Double,
+            _ f1: Double? = nil,
+            glide: Double = 0,
+            amplitude: Double,
+            onset: Double = 0,
+            tau: Double = 0
+        ) {
+            self.f0 = f0
+            self.f1 = f1 ?? f0
+            self.glide = glide
+            self.amplitude = amplitude
+            self.onset = onset
+            self.tau = tau
+        }
+    }
+
+    private struct Noise {
+        enum Kind { case bandpass, transient }
+        let kind: Kind
+        let length: Double
+        let amplitude: Double
+        let center: Double
+        let q: Double
+
+        init(
+            kind: Kind, length: Double, amplitude: Double,
+            center: Double = 0, q: Double = 0
+        ) {
+            self.kind = kind
+            self.length = length
+            self.amplitude = amplitude
+            self.center = center
+            self.q = q
+        }
+    }
+
+    private struct Spec {
+        let duration: Double
+        let attack: Double
+        let decayTau: Double
+        let tail: Double
+        let peak: Double
+        let norm: Double
+        let partials: [Partial]
+        let noise: Noise?
+    }
+
+    /// 六张定稿参数表：波形/基频/泛音/包络/时长/峰值/情绪。配色与观感由 mood 描述。
+    private static func spec(for sound: SoundID) -> Spec {
         switch sound {
         case .dewdrop:
-            // 清透水滴：短促上扬正弦 + 快速指数衰减
-            let freq = 1100.0 + 1500.0 * (t / 0.085)
-            value = sin(twoPi * freq * t) * exp(-t * 46.0) * 0.9
-
+            // 正弦上滑 720→1180Hz / 28ms；1×a=1.0，2×a=0.18；attack 1.5ms，τ=26ms，尾 5ms；95ms，峰值 0.22
+            return Spec(
+                duration: 0.095, attack: 0.0015, decayTau: 0.026, tail: 0.005,
+                peak: 0.22, norm: 1.0 / 1.18,
+                partials: [
+                    Partial(720, 1180, glide: 0.028, amplitude: 1.0),
+                    Partial(1440, 2360, glide: 0.028, amplitude: 0.18),
+                ],
+                noise: nil
+            )
         case .paperwhisper:
-            // 纸语：极轻带通噪声，起振快、收束快
-            let envelope = min(1.0, t / 0.008) * exp(-t * 34.0)
-            let raw = Double(noise.next())
-            value = (raw - previousNoise(seed: seed, t: t)) * envelope * 0.55
-
+            // 带通白噪声 2.2kHz / Q≈0.7 + 280Hz 正弦 a=0.08；attack 3ms，τ=16ms，尾 5ms；58ms，峰值 0.10
+            return Spec(
+                duration: 0.058, attack: 0.003, decayTau: 0.016, tail: 0.005,
+                peak: 0.10, norm: 1.0 / 1.08,
+                partials: [Partial(280, amplitude: 0.08)],
+                noise: Noise(kind: .bandpass, length: 0.058, amplitude: 1.0, center: 2200, q: 0.7)
+            )
         case .woodtap:
-            // 木叩：钝而短的木质基音 + 一点点敲击噪声
-            let body = sin(twoPi * 430.0 * t) * exp(-t * 32.0)
-            let knock = Double(noise.next()) * exp(-t * 130.0)
-            value = body * 0.85 + knock * 0.18
-
+            // 420Hz a=1.0 τ=22ms + 2.01× a=0.30 τ=10ms + 2.98× a=0.10 τ=7ms；attack 1ms，尾 5ms；75ms，峰值 0.24
+            return Spec(
+                duration: 0.075, attack: 0.001, decayTau: 0, tail: 0.005,
+                peak: 0.24, norm: 1.0 / 1.40,
+                partials: [
+                    Partial(420, amplitude: 1.0, tau: 0.022),
+                    Partial(420 * 2.01, amplitude: 0.30, tau: 0.010),
+                    Partial(420 * 2.98, amplitude: 0.10, tau: 0.007),
+                ],
+                noise: nil
+            )
         case .chime:
-            // 风铃：两个泛音错开衰减，尾音轻漾
-            value = sin(twoPi * 880.0 * t) * exp(-t * 14.0)
-                + 0.42 * sin(twoPi * 1320.0 * t) * exp(-t * 18.0)
-
+            // 协和三正弦 C6=1046.5 a=1.0 / G6=1568 a=0.5 / C7=2093 a=0.14；软起 3ms，τ=42ms，尾 6ms；140ms，峰值 0.18
+            return Spec(
+                duration: 0.140, attack: 0.003, decayTau: 0.042, tail: 0.006,
+                peak: 0.18, norm: 1.0 / 1.64,
+                partials: [
+                    Partial(1046.5, amplitude: 1.0),
+                    Partial(1568, amplitude: 0.5),
+                    Partial(2093, amplitude: 0.14),
+                ],
+                noise: nil
+            )
         case .bubble:
-            // 气泡：圆润上滑音 + 起始一点泡裂噪声
-            let progress = min(1.0, t / 0.08)
-            let freq = 320.0 + 980.0 * pow(progress, 1.5)
-            let pop = Double(noise.next()) * exp(-t * 220.0)
-            value = sin(twoPi * freq * t) * exp(-t * 26.0) * 0.85 + pop * 0.12
-
+            // 正弦上滑 480→880Hz / 22ms；2×a=0.10 + 1.5ms 起音噪声 a=0.05；attack 1ms，τ=14ms，尾 5ms；52ms，峰值 0.20
+            return Spec(
+                duration: 0.052, attack: 0.001, decayTau: 0.014, tail: 0.005,
+                peak: 0.20, norm: 1.0 / 1.15,
+                partials: [
+                    Partial(480, 880, glide: 0.022, amplitude: 1.0),
+                    Partial(960, 1760, glide: 0.022, amplitude: 0.10),
+                ],
+                noise: Noise(kind: .transient, length: 0.0015, amplitude: 0.05)
+            )
         case .starlight:
-            // 星响：高频星簇 + 轻微闪烁包络，尾巴带一点回响
-            let shimmer = 0.85 + 0.15 * sin(twoPi * 7.0 * t)
-            let cluster = sin(twoPi * 2093.0 * t) * exp(-t * 20.0)
-                + 0.55 * sin(twoPi * 3136.0 * t) * exp(-t * 26.0)
-                + 0.30 * sin(twoPi * 4186.0 * t) * exp(-t * 34.0)
-            value = cluster * shimmer * 0.75
+            // E6=1318.5@t0 a=0.6 / A6=1760@t11ms a=0.5 / E7=2637@t22ms a=0.35；每音 attack 2ms τ=22ms，整体尾 5ms；70ms，峰值 0.14
+            return Spec(
+                duration: 0.070, attack: 0.002, decayTau: 0.022, tail: 0.005,
+                peak: 0.14, norm: 1.0 / 1.45,
+                partials: [
+                    Partial(1318.5, amplitude: 0.6, onset: 0),
+                    Partial(1760, amplitude: 0.5, onset: 0.011),
+                    Partial(2637, amplitude: 0.35, onset: 0.022),
+                ],
+                noise: nil
+            )
+        }
+    }
+
+    /// 统一包络：raised-cosine 淡入 + 指数衰减 + 尾淡出，首尾归零无爆音。
+    private static func envelope(
+        t: Double, attack: Double, tau: Double, tail: Double, duration: Double
+    ) -> Double {
+        guard t > 0, t < duration else { return 0 }
+        var e: Double
+        if t < attack {
+            e = 0.5 - 0.5 * cos(Double.pi * t / attack)
+        } else {
+            e = exp(-(t - attack) / tau)
+        }
+        if t > duration - tail {
+            e *= 0.5 - 0.5 * cos(Double.pi * (duration - t) / tail)
+        }
+        return e
+    }
+
+    /// 滑音积分相位：线性扫频 f(t) 的 integral(2πf dt)，避免用 sin(2πf(t)·t) 的相位错误。
+    private static func glidePhase(t: Double, f0: Double, f1: Double, glide: Double) -> Double {
+        guard t > 0 else { return 0 }
+        guard glide > 0, f1 != f0 else { return twoPi * f0 * t }
+        let g = min(t, glide)
+        let atGlide = twoPi * (f0 * g + (f1 - f0) * g * g / (2 * glide))
+        guard t > glide else { return atGlide }
+        return atGlide + twoPi * f1 * (t - glide)
+    }
+
+    /// 高斯窗余弦 FIR 带通：中心 2.2kHz、Q≈0.7，无跨帧状态，纯函数可复现。
+    private static func bandpassNoise(seed: UInt64, index: Int, center: Double, q: Double) -> Double {
+        let sigma = Double(sampleRate) / (twoPi * (center / q))
+        let radius = max(1, Int(ceil(sigma * 3)))
+        var acc = 0.0
+        var weight = 0.0
+        for k in -radius...radius {
+            let w = cos(twoPi * center * Double(k) / Double(sampleRate))
+                * exp(-0.5 * Double(k * k) / (sigma * sigma))
+            acc += w * SeededNoise.value(seed: seed, index: index + k)
+            weight += abs(w)
+        }
+        return weight > 0 ? acc / weight : 0
+    }
+
+    public static func duration(for sound: SoundID, variant: Int = 0) -> Double {
+        spec(for: sound).duration * durationScale(variant: variant)
+    }
+
+    /// t 单位为秒，输出已限制幅度的采样值；峰值按分音感知响度分层，均 ≤ 0.24。
+    public static func sample(
+        _ sound: SoundID,
+        at t: Double,
+        seed: UInt64 = 0x5EED,
+        variant: Int = 0
+    ) -> Float {
+        let spec = spec(for: sound)
+        let scale = durationScale(variant: variant)
+        let duration = spec.duration * scale
+        guard t > 0, t < duration else { return 0 }
+
+        var source = 0.0
+        for partial in spec.partials {
+            let onset = partial.onset * scale
+            let local = t - onset
+            guard local > 0 else { continue }
+            let tau = (partial.tau > 0 ? partial.tau : spec.decayTau) * scale
+            let env = envelope(
+                t: local,
+                attack: spec.attack * scale,
+                tau: tau,
+                tail: spec.tail * scale,
+                duration: duration - onset
+            )
+            let phase = glidePhase(
+                t: local,
+                f0: partial.f0 * pitchScale(variant: variant),
+                f1: partial.f1 * pitchScale(variant: variant),
+                glide: partial.glide * scale
+            )
+            source += partial.amplitude * sin(phase) * env
         }
 
-        return Float(max(-1.0, min(1.0, value))) * 0.25
+        if let noise = spec.noise {
+            let onset = 0.0
+            let local = t - onset
+            let index = Int(t * Double(sampleRate))
+            switch noise.kind {
+            case .bandpass:
+                let n = bandpassNoise(
+                    seed: seed ^ 0x5A17, index: index, center: noise.center, q: noise.q
+                )
+                let env = envelope(
+                    t: local, attack: spec.attack * scale, tau: spec.decayTau * scale,
+                    tail: spec.tail * scale, duration: duration
+                )
+                source += noise.amplitude * n * env
+            case .transient:
+                let n = SeededNoise.value(seed: seed ^ 0xA5A5, index: index)
+                source += noise.amplitude * n * max(0, 1 - local / noise.length)
+            }
+        }
+
+        let value = spec.peak * spec.norm * source
+        return Float(max(-1.0, min(1.0, value)))
     }
 
-    /// 纸语用的一阶差分需要上一个采样；用最小可复现近似替代。
-    private static func previousNoise(seed: UInt64, t: Double) -> Double {
-        var n = SeededNoise(seed: seed ^ 0x1)
-        _ = n.next()
-        return Double(n.next()) * 0.6
-    }
-
-    public static func renderBuffer(for sound: SoundID) -> AVAudioPCMBuffer {
+    public static func renderBuffer(for sound: SoundID, variant: Int = 0) -> AVAudioPCMBuffer {
         let format = renderFormat
-        let frameCount = AVAudioFrameCount(Double(sampleRate) * duration(for: sound))
+        let frameCount = AVAudioFrameCount(Double(sampleRate) * duration(for: sound, variant: variant))
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount)!
         buffer.frameLength = frameCount
         guard let channel = buffer.floatChannelData?[0] else { return buffer }
+        var peak: Float = 0
         for i in 0..<Int(frameCount) {
-            channel[i] = sample(sound, at: Double(i) / Double(sampleRate))
+            let v = sample(sound, at: Double(i) / Double(sampleRate), variant: variant)
+            channel[i] = v
+            peak = max(peak, abs(v))
         }
+        // 归一化到定稿峰值，分音叠加不超目标；首尾强制归零，杜绝 click/pop。
+        let target = Float(spec(for: sound).peak)
+        if peak > 0, abs(peak - target) > 0.0001 {
+            let scale = target / peak
+            for i in 0..<Int(frameCount) { channel[i] *= scale }
+        }
+        if frameCount > 1 { channel[Int(frameCount) - 1] = 0 }
         return buffer
     }
 }
@@ -252,7 +453,7 @@ public final class SoundEngine {
 
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
-    private var buffers: [SoundID: AVAudioPCMBuffer] = [:]
+    private var buffers: [SoundID: [AVAudioPCMBuffer]] = [:]
     private var currentVolume: Double = 0.6
     private var currentMuted = false
     private var lastPlayed: [SoundID: TimeInterval] = [:]
@@ -277,9 +478,13 @@ public final class SoundEngine {
         // 纯函数合成放后台，主线程零阻塞。
         audioQueue.async { [weak self] in
             guard let self else { return }
-            var rendered: [SoundID: AVAudioPCMBuffer] = [:]
+            var rendered: [SoundID: [AVAudioPCMBuffer]] = [:]
             for sound in SoundID.allCases {
-                rendered[sound] = SoundSynthesis.renderBuffer(for: sound)
+                for variant in 0..<SoundSynthesis.variantCount {
+                    rendered[sound, default: []].append(
+                        SoundSynthesis.renderBuffer(for: sound, variant: variant)
+                    )
+                }
             }
             self.stateLock.lock()
             self.buffers = rendered
@@ -498,7 +703,9 @@ public final class SoundEngine {
     /// 唯一的调度入口，必须在 audioQueue 上执行。
     private func schedule(_ sound: SoundID, isPreview: Bool, allowRetry: Bool) {
         stateLock.lock()
-        guard let player, let engine, let buffer = buffers[sound] else {
+        guard let player, let engine,
+              let variants = buffers[sound],
+              let buffer = variants.randomElement() else {
             stashWhenNotReadyLocked(sound, isPreview: isPreview)
             let current = status
             let needsPrepare = !preparing

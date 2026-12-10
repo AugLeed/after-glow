@@ -52,6 +52,8 @@ public struct ThemeDefinition {
     public let particleSize: CGFloat
     public let particleLifetime: TimeInterval
     public let driftSpeed: CGFloat
+    /// v0.4 粒子下落重力（pt/s²）：数值越小飘得越慢，越大下沉越快。
+    public let fallGravity: CGFloat
     public let style: ParticleStyle
 
     public enum ParticleStyle: String {
@@ -72,6 +74,7 @@ public struct ThemeDefinition {
         particleSize: CGFloat,
         particleLifetime: TimeInterval,
         driftSpeed: CGFloat,
+        fallGravity: CGFloat,
         style: ParticleStyle
     ) {
         self.id = id
@@ -83,6 +86,7 @@ public struct ThemeDefinition {
         self.particleSize = particleSize
         self.particleLifetime = particleLifetime
         self.driftSpeed = driftSpeed
+        self.fallGravity = fallGravity
         self.style = style
     }
 
@@ -106,40 +110,40 @@ public enum ThemeCatalog {
             primary: NSColor(calibratedRed: 0.96, green: 0.72, blue: 0.78, alpha: 1),
             accent: NSColor(calibratedRed: 0.99, green: 0.86, blue: 0.89, alpha: 1),
             glow: NSColor(calibratedRed: 1.00, green: 0.80, blue: 0.86, alpha: 1),
-            barOpacity: 0.42, particleCount: 7, particleSize: 5.0,
-            particleLifetime: 1.5, driftSpeed: 12, style: .petals
+            barOpacity: 0.42, particleCount: 8, particleSize: 4.2,
+            particleLifetime: 1.25, driftSpeed: 10, fallGravity: 28, style: .petals
         ),
         ThemeDefinition(
             id: .koi,
             primary: NSColor(calibratedRed: 0.90, green: 0.62, blue: 0.30, alpha: 1),
             accent: NSColor(calibratedRed: 0.99, green: 0.83, blue: 0.46, alpha: 1),
             glow: NSColor(calibratedRed: 1.00, green: 0.76, blue: 0.36, alpha: 1),
-            barOpacity: 0.38, particleCount: 5, particleSize: 8.0,
-            particleLifetime: 1.2, driftSpeed: 46, style: .koi
+            barOpacity: 0.38, particleCount: 5, particleSize: 5.0,
+            particleLifetime: 1.0, driftSpeed: 8, fallGravity: 40, style: .koi
         ),
         ThemeDefinition(
             id: .vine,
             primary: NSColor(calibratedRed: 0.48, green: 0.70, blue: 0.50, alpha: 1),
             accent: NSColor(calibratedRed: 0.70, green: 0.85, blue: 0.62, alpha: 1),
             glow: NSColor(calibratedRed: 0.62, green: 0.82, blue: 0.58, alpha: 1),
-            barOpacity: 0.34, particleCount: 6, particleSize: 3.5,
-            particleLifetime: 2.0, driftSpeed: 8, style: .vine
+            barOpacity: 0.34, particleCount: 6, particleSize: 3.2,
+            particleLifetime: 1.4, driftSpeed: 4, fallGravity: 22, style: .vine
         ),
         ThemeDefinition(
             id: .firefly,
             primary: NSColor(calibratedRed: 0.98, green: 0.80, blue: 0.42, alpha: 1),
             accent: NSColor(calibratedRed: 1.00, green: 0.92, blue: 0.64, alpha: 1),
             glow: NSColor(calibratedRed: 1.00, green: 0.84, blue: 0.40, alpha: 1),
-            barOpacity: 0.40, particleCount: 9, particleSize: 3.0,
-            particleLifetime: 1.8, driftSpeed: 6, style: .firefly
+            barOpacity: 0.40, particleCount: 8, particleSize: 2.8,
+            particleLifetime: 1.3, driftSpeed: 6, fallGravity: 30, style: .firefly
         ),
         ThemeDefinition(
             id: .snowtrace,
             primary: NSColor(calibratedRed: 0.86, green: 0.92, blue: 0.98, alpha: 1),
             accent: NSColor(calibratedRed: 0.98, green: 0.99, blue: 1.00, alpha: 1),
             glow: NSColor(calibratedRed: 0.90, green: 0.95, blue: 1.00, alpha: 1),
-            barOpacity: 0.30, particleCount: 8, particleSize: 2.6,
-            particleLifetime: 1.3, driftSpeed: 18, style: .snow
+            barOpacity: 0.30, particleCount: 9, particleSize: 2.4,
+            particleLifetime: 1.1, driftSpeed: 8, fallGravity: 34, style: .snow
         ),
     ]
 

@@ -19,7 +19,9 @@ public enum TrailGeometry {
     // 面板内边距与上限
     public static let panelInsetX: CGFloat = 16
     public static let panelInsetTop: CGFloat = 14
-    public static let panelInsetBottom: CGFloat = 28
+    public static let panelInsetBottom: CGFloat = 40
+    /// v0.4 粒子下落带高度（从轨迹线往下）：粒子只在此带内下落，触底前消散。
+    public static let particleBandBottom: CGFloat = 34
     public static let panelMaxWidth: CGFloat = 1200
     public static let panelMaxHeight: CGFloat = 200
     public static let mousePanelSize = CGSize(width: 260, height: 40)
@@ -222,6 +224,16 @@ public enum TrailGeometry {
     public static func local(_ axPoint: CGPoint, in axFrame: CGRect) -> CGPoint {
         CGPoint(x: axPoint.x - axFrame.minX, y: axPoint.y - axFrame.minY)
     }
+
+    /// 轨迹几何纯函数：先截尾保头部，再算面板 frame 与绘制局部坐标。
+    /// 气泡跟随期间不写 panel 位置，但仍需这份局部坐标来画轨迹。
+    public static func trailGeometry(start: CGPoint, end: CGPoint, in screen: CGRect) -> PanelGeometry {
+        panelGeometry(
+            start: start,
+            end: capTrailEnd(start: start, end: end, maxLength: trailLengthLimit),
+            in: screen
+        )
+    }
 }
 
 // MARK: - 提醒锚点决策（纯函数，可单测）
@@ -241,5 +253,71 @@ public enum ReminderAnchorResolver {
     ) -> ReminderAnchor {
         if sessionActive, let caretRect { return .caret(caretRect) }
         return .mouse(mouse)
+    }
+}
+
+// MARK: - v0.4 提醒气泡跟随（纯函数，可单测）
+
+/// 30fps 限频 + 1.5pt 死区 + τ≈70ms 指数平滑。翻转只允许发生在 caret 一路。
+public enum BubbleFollow {
+    public static let frameInterval: TimeInterval = 1.0 / 30.0
+    public static let deadZone: CGFloat = 1.5
+    public static let smoothingTau: Double = 0.07
+
+    public static func shouldAdvance(now: TimeInterval, lastApplyAt: TimeInterval) -> Bool {
+        now - lastApplyAt >= frameInterval
+    }
+
+    public static func shouldMove(from: CGPoint, toward: CGPoint) -> Bool {
+        hypot(toward.x - from.x, toward.y - from.y) >= deadZone
+    }
+
+    public static func smoothed(from: CGPoint, toward: CGPoint, dt: TimeInterval) -> CGPoint {
+        let alpha = CGFloat(1.0 - exp(-max(0, dt) / smoothingTau))
+        return CGPoint(
+            x: from.x + (toward.x - from.x) * alpha,
+            y: from.y + (toward.y - from.y) * alpha
+        )
+    }
+
+    /// AX 光标 rect → 面板在 AppKit 全局坐标下的原点（左下原点，Y 向上，只翻一次）。
+    public static func caretPanelOrigin(
+        axRect: CGRect,
+        viewportWidth: CGFloat,
+        viewportHeight: CGFloat,
+        screens: [CGRect],
+        fallback: CGRect
+    ) -> CGPoint {
+        let screen = TrailGeometry.screenFrame(
+            containingAX: CGPoint(x: axRect.minX, y: axRect.midY),
+            screens: screens,
+            fallback: fallback
+        )
+        let left = TrailGeometry.clamp(
+            axRect.minX - 4, min: screen.minX, max: screen.maxX - viewportWidth
+        )
+        let axTop = axRect.maxY + TrailGeometry.caretLineGap
+        return CGPoint(
+            x: left,
+            y: screen.maxY - axTop - viewportHeight
+        )
+    }
+
+    /// 鼠标点已是 AppKit 全局坐标 → 面板原点；原样使用，不翻 Y。
+    public static func mousePanelOrigin(
+        point: CGPoint,
+        viewportWidth: CGFloat,
+        viewportHeight: CGFloat,
+        screens: [CGRect],
+        fallback: CGRect
+    ) -> CGPoint {
+        let screen = TrailGeometry.screenFrame(
+            containingAppKit: point, screens: screens, fallback: fallback
+        )
+        return TrailGeometry.mousePanelFrame(
+            point: point,
+            screen: screen,
+            size: CGSize(width: viewportWidth, height: viewportHeight)
+        ).origin
     }
 }

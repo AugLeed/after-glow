@@ -2,6 +2,8 @@ import Combine
 import Foundation
 
 private struct SettingsSnapshot: Codable {
+    /// 旧文件缺字段解码为 1；v0.4 迁移后写回 2，保证迁移只跑一次。
+    var schemaVersion: Int = 1
     var isEnabled: Bool = true
     var selectedTheme: ThemeID = .floral
     var selectedSound: SoundID = .dewdrop
@@ -14,6 +16,61 @@ private struct SettingsSnapshot: Codable {
     var sensitiveBundleIDs: [String] = Array(PrivacyGuard.defaultSensitiveBundles)
     var reminderIdleThresholdSeconds: Double = 60
     var trailPauseSeconds: Double = 2.0
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, isEnabled, selectedTheme, selectedSound, volume, isMuted
+        case idleSleepSeconds, barLength, reminderMasterEnabled, reminders
+        case sensitiveBundleIDs, reminderIdleThresholdSeconds, trailPauseSeconds
+    }
+
+    init(
+        schemaVersion: Int = 1,
+        isEnabled: Bool = true,
+        selectedTheme: ThemeID = .floral,
+        selectedSound: SoundID = .dewdrop,
+        volume: Double = 0.6,
+        isMuted: Bool = false,
+        idleSleepSeconds: Double = 3.0,
+        barLength: Double = 96,
+        reminderMasterEnabled: Bool = true,
+        reminders: [ReminderTask] = ReminderTask.defaults,
+        sensitiveBundleIDs: [String] = Array(PrivacyGuard.defaultSensitiveBundles),
+        reminderIdleThresholdSeconds: Double = 60,
+        trailPauseSeconds: Double = 2.0
+    ) {
+        self.schemaVersion = schemaVersion
+        self.isEnabled = isEnabled
+        self.selectedTheme = selectedTheme
+        self.selectedSound = selectedSound
+        self.volume = volume
+        self.isMuted = isMuted
+        self.idleSleepSeconds = idleSleepSeconds
+        self.barLength = barLength
+        self.reminderMasterEnabled = reminderMasterEnabled
+        self.reminders = reminders
+        self.sensitiveBundleIDs = sensitiveBundleIDs
+        self.reminderIdleThresholdSeconds = reminderIdleThresholdSeconds
+        self.trailPauseSeconds = trailPauseSeconds
+    }
+
+    /// 旧文件缺字段（含 schemaVersion）一律用默认值补齐，保证 v0.3 设置不被整体丢弃。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        selectedTheme = try c.decodeIfPresent(ThemeID.self, forKey: .selectedTheme) ?? .floral
+        selectedSound = try c.decodeIfPresent(SoundID.self, forKey: .selectedSound) ?? .dewdrop
+        volume = try c.decodeIfPresent(Double.self, forKey: .volume) ?? 0.6
+        isMuted = try c.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        idleSleepSeconds = try c.decodeIfPresent(Double.self, forKey: .idleSleepSeconds) ?? 3.0
+        barLength = try c.decodeIfPresent(Double.self, forKey: .barLength) ?? 96
+        reminderMasterEnabled = try c.decodeIfPresent(Bool.self, forKey: .reminderMasterEnabled) ?? true
+        reminders = try c.decodeIfPresent([ReminderTask].self, forKey: .reminders) ?? ReminderTask.defaults
+        sensitiveBundleIDs = try c.decodeIfPresent([String].self, forKey: .sensitiveBundleIDs)
+            ?? Array(PrivacyGuard.defaultSensitiveBundles)
+        reminderIdleThresholdSeconds = try c.decodeIfPresent(Double.self, forKey: .reminderIdleThresholdSeconds) ?? 60
+        trailPauseSeconds = try c.decodeIfPresent(Double.self, forKey: .trailPauseSeconds) ?? 2.0
+    }
 }
 
 /// 全部用户设置，本地 JSON 持久化。不含任何输入内容字段。
@@ -56,6 +113,9 @@ public final class AppSettings: ObservableObject {
         didSet { persist() }
     }
 
+    /// 本次启动迁移了多少条旧默认 2.6s 提醒；仅内存计数，schema 版本负责“只跑一次”。
+    public private(set) var reminderDurationMigrationCount: Int = 0
+
     private let fileURL: URL
     private let persistQueue = DispatchQueue(label: "com.afterglow.settings.persist", qos: .utility)
     private var persistWork: DispatchWorkItem?
@@ -70,6 +130,8 @@ public final class AppSettings: ObservableObject {
         self.fileURL = dir.appendingPathComponent("settings.json")
 
         var migratedLegacyVolume = false
+        var migratedSchema = false
+        var migratedDurationCount = 0
         let snapshot: SettingsSnapshot
         if let data = try? Data(contentsOf: fileURL),
            var decoded = try? JSONDecoder().decode(SettingsSnapshot.self, from: data) {
@@ -78,10 +140,21 @@ public final class AppSettings: ObservableObject {
                 decoded.volume = 0.6
                 migratedLegacyVolume = true
             }
+            // v0.4 schema 2：旧默认 2.6s（±0.01）视为未设置 → 5.0；用户真改过的值保留。
+            if decoded.schemaVersion < 2 {
+                for index in decoded.reminders.indices
+                where abs(decoded.reminders[index].durationSeconds - 2.6) <= 0.01 {
+                    decoded.reminders[index].durationSeconds = ReminderTiming.defaultDuration
+                    migratedDurationCount += 1
+                }
+                decoded.schemaVersion = 2
+                migratedSchema = true
+            }
             snapshot = decoded
         } else {
             snapshot = SettingsSnapshot()
         }
+        self.reminderDurationMigrationCount = migratedDurationCount
 
         self.isEnabled = snapshot.isEnabled
         self.selectedTheme = snapshot.selectedTheme
@@ -96,7 +169,7 @@ public final class AppSettings: ObservableObject {
         self.reminderIdleThresholdSeconds = snapshot.reminderIdleThresholdSeconds
         self.trailPauseSeconds = snapshot.trailPauseSeconds
         self.isLoading = false
-        if migratedLegacyVolume { persist() }
+        if migratedLegacyVolume || migratedSchema { persist() }
     }
 
     // MARK: - 提醒模型层单一写入口
@@ -159,6 +232,7 @@ public final class AppSettings: ObservableObject {
 
     private func currentSnapshot() -> SettingsSnapshot {
         SettingsSnapshot(
+            schemaVersion: 2,
             isEnabled: isEnabled,
             selectedTheme: selectedTheme,
             selectedSound: selectedSound,

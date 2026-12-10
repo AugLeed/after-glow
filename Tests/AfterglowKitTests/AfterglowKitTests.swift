@@ -603,6 +603,139 @@ final class AfterglowKitTests: XCTestCase {
         XCTAssertTrue(ElectronSupport.isElectron(bundleIdentifier: "com.hifox.desktop", appURL: nil))
         XCTAssertFalse(ElectronSupport.isElectron(bundleIdentifier: "com.apple.Safari", appURL: nil))
     }
+
+    // MARK: - v0.4 音效重设计（红蝶参数表逐字照搬）
+
+    func testV04SoundPeaksFollowLoudnessTiersAndStayUnderQuarter() {
+        let targets: [SoundID: Float] = [
+            .paperwhisper: 0.10, .starlight: 0.14, .chime: 0.18,
+            .bubble: 0.20, .dewdrop: 0.22, .woodtap: 0.24,
+        ]
+        for (sound, target) in targets {
+            let buffer = SoundSynthesis.renderBuffer(for: sound)
+            guard let channel = buffer.floatChannelData?[0] else {
+                XCTFail("missing channel: \(sound)")
+                continue
+            }
+            var peak: Float = 0
+            for i in 0..<Int(buffer.frameLength) { peak = max(peak, abs(channel[i])) }
+            XCTAssertEqual(peak, target, accuracy: 0.002, "\(sound) 峰值不符合定稿参数表")
+            XCTAssertLessThanOrEqual(peak, 0.25)
+            XCTAssertEqual(channel[0], 0, accuracy: 0, "\(sound) 首样本未归零")
+            XCTAssertEqual(channel[Int(buffer.frameLength) - 1], 0, accuracy: 0, "\(sound) 尾样本未归零")
+        }
+    }
+
+    func testV04VariantFactorsStayWithinPitchAndDurationBounds() {
+        for variant in 0..<SoundSynthesis.variantCount {
+            XCTAssertLessThanOrEqual(abs(SoundSynthesis.pitchScale(variant: variant) - 1), 0.03 + 1e-9)
+            XCTAssertLessThanOrEqual(abs(SoundSynthesis.durationScale(variant: variant) - 1), 0.10 + 1e-9)
+            let duration = SoundSynthesis.duration(for: .dewdrop, variant: variant)
+            XCTAssertLessThan(duration, 0.15)
+            let buffer = SoundSynthesis.renderBuffer(for: .dewdrop, variant: variant)
+            XCTAssertEqual(
+                Float(buffer.frameLength), Float(Int(44_100.0 * duration)), accuracy: 1
+            )
+        }
+    }
+
+    // MARK: - v0.4 动效（李慕婉规格：粒子下落）
+
+    func testV04ThemeFallGravityAndParticleParameters() {
+        let gravity: [ThemeID: CGFloat] = [.floral: 28, .koi: 40, .vine: 22, .firefly: 30, .snowtrace: 34]
+        let counts: [ThemeID: Int] = [.floral: 8, .koi: 5, .vine: 6, .firefly: 8, .snowtrace: 9]
+        let lifetimes: [ThemeID: Double] = [.floral: 1.25, .koi: 1.0, .vine: 1.4, .firefly: 1.3, .snowtrace: 1.1]
+        let speeds: [ThemeID: CGFloat] = [.floral: 10, .koi: 8, .vine: 4, .firefly: 6, .snowtrace: 8]
+        let sizes: [ThemeID: CGFloat] = [.floral: 4.2, .koi: 5.0, .vine: 3.2, .firefly: 2.8, .snowtrace: 2.4]
+        for id in ThemeID.allCases {
+            let theme = ThemeCatalog.theme(for: id)
+            XCTAssertEqual(theme.fallGravity, gravity[id]!, "\(id) fallGravity")
+            XCTAssertEqual(theme.particleCount, counts[id]!, "\(id) count")
+            XCTAssertEqual(theme.particleLifetime, lifetimes[id]!, "\(id) lifetime")
+            XCTAssertEqual(theme.driftSpeed, speeds[id]!, "\(id) driftSpeed")
+            XCTAssertEqual(theme.particleSize, sizes[id]!, "\(id) size")
+        }
+    }
+
+    func testV04ParticleBandGeometryKeepsParticlesBelowText() {
+        XCTAssertEqual(TrailGeometry.panelInsetBottom, 40)
+        XCTAssertEqual(TrailGeometry.particleBandBottom, 34)
+        XCTAssertEqual(TrailGeometry.caretLineGap, 3)
+        XCTAssertEqual(TrailFade.duration, 0.4)
+    }
+
+    // MARK: - v0.4 提醒气泡（清水方案：跟随 + 延长）
+
+    func testV04ReminderTimingSegmentsAndAlpha() {
+        XCTAssertEqual(ReminderTiming.defaultDuration, 5.0)
+        XCTAssertEqual(ReminderTiming.rise, 0.18)
+        XCTAssertEqual(ReminderTiming.hold, 4.32)
+        XCTAssertEqual(ReminderTiming.fall, 0.5)
+        XCTAssertEqual(
+            ReminderTiming.rise + ReminderTiming.hold + ReminderTiming.fall, 5.0, accuracy: 1e-9
+        )
+        XCTAssertEqual(ReminderTask(name: "护眼").durationSeconds, 5.0)
+        XCTAssertEqual(ReminderTiming.alpha(elapsed: 0, duration: 5), 0)
+        XCTAssertEqual(ReminderTiming.alpha(elapsed: 0.09, duration: 5), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(ReminderTiming.alpha(elapsed: 0.18, duration: 5), 1)
+        XCTAssertEqual(ReminderTiming.alpha(elapsed: 4.5, duration: 5), 1)
+        XCTAssertEqual(ReminderTiming.alpha(elapsed: 4.75, duration: 5), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(ReminderTiming.alpha(elapsed: 5, duration: 5), 0)
+    }
+
+    func testV04BubbleFollowRateDeadZoneAndSmoothing() {
+        XCTAssertFalse(BubbleFollow.shouldAdvance(now: 1.0 / 60, lastApplyAt: 0))
+        XCTAssertTrue(BubbleFollow.shouldAdvance(now: 1.0 / 30, lastApplyAt: 0))
+        XCTAssertFalse(BubbleFollow.shouldMove(from: .zero, toward: CGPoint(x: 1.4, y: 0)))
+        XCTAssertTrue(BubbleFollow.shouldMove(from: .zero, toward: CGPoint(x: 1.6, y: 0)))
+        let next = BubbleFollow.smoothed(
+            from: .zero, toward: CGPoint(x: 100, y: 0), dt: BubbleFollow.smoothingTau
+        )
+        XCTAssertEqual(next.x, 100 * (1 - exp(-1)), accuracy: 0.001)
+        XCTAssertEqual(next.y, 0)
+    }
+
+    func testV04BubbleAnchorOriginsDoNotDoubleFlipMouse() {
+        let main = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let caret = BubbleFollow.caretPanelOrigin(
+            axRect: CGRect(x: 100, y: 200, width: 0, height: 20),
+            viewportWidth: 260, viewportHeight: 72, screens: [main], fallback: main
+        )
+        XCTAssertEqual(caret, CGPoint(x: 96, y: 785))
+        // AppKit → AX 反推只翻一次，落回 caret.maxY + gap。
+        XCTAssertEqual(main.maxY - caret.y - 72, 223)
+
+        let mouse = BubbleFollow.mousePanelOrigin(
+            point: CGPoint(x: 500, y: 400),
+            viewportWidth: 260, viewportHeight: 40, screens: [main], fallback: main
+        )
+        XCTAssertEqual(mouse, CGPoint(x: 512, y: 346))
+    }
+
+    func testV04DurationMigrationTouchesLegacyDefaultOnlyOnce() {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("afterglow-v04-migration-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let dir = temp.appendingPathComponent("Afterglow", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("settings.json")
+        // 完整快照（模拟 v0.3 写出的文件）：无 schemaVersion 字段 → 解码为 1。
+        let json = #"{"isEnabled":true,"selectedTheme":"floral","selectedSound":"dewdrop","volume":0.6,"isMuted":false,"idleSleepSeconds":3,"barLength":96,"reminderMasterEnabled":true,"reminders":[{"id":"legacy","name":"喝水","symbol":"drop.fill","intervalMinutes":30,"durationSeconds":2.6,"isEnabled":true,"playsSound":false},{"id":"custom","name":"护眼","symbol":"eye.fill","intervalMinutes":45,"durationSeconds":3.7,"isEnabled":true,"playsSound":false}],"sensitiveBundleIDs":["com.apple.Safari"],"reminderIdleThresholdSeconds":60,"trailPauseSeconds":2}"#
+        try? json.write(to: url, atomically: true, encoding: .utf8)
+
+        let settings = AppSettings(directory: temp)
+        XCTAssertEqual(settings.reminderDurationMigrationCount, 1)
+        XCTAssertEqual(settings.reminders.first(where: { $0.id == "legacy" })?.durationSeconds, 5.0)
+        XCTAssertEqual(settings.reminders.first(where: { $0.id == "custom" })?.durationSeconds, 3.7)
+
+        settings.flush()
+        let raw = try? String(contentsOf: url, encoding: .utf8)
+        XCTAssertTrue(raw?.contains(#""schemaVersion":2"#) ?? false)
+
+        let reloaded = AppSettings(directory: temp)
+        XCTAssertEqual(reloaded.reminderDurationMigrationCount, 0)
+        XCTAssertEqual(reloaded.reminders.first(where: { $0.id == "legacy" })?.durationSeconds, 5.0)
+    }
 }
 
 private final class FakeCaretProvider: CaretProviding {

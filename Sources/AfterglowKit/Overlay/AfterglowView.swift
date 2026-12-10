@@ -11,6 +11,8 @@ public final class AfterglowView: NSView {
         var y: CGFloat
         var vx: CGFloat
         var vy: CGFloat
+        /// v0.4：每帧 vy += gravity*dt，粒子只向下掉落。
+        var gravity: CGFloat
         var age: TimeInterval
         var lifetime: TimeInterval
         var size: CGFloat
@@ -139,9 +141,16 @@ public final class AfterglowView: NSView {
         for i in microGlows.indices { microGlows[i].age += dt }
 
         particles = particles.filter { $0.age < $0.lifetime }
+        let bandBottom = baseY + TrailGeometry.particleBandBottom
         for i in particles.indices {
+            // v0.4：只向下掉落，vy 随重力增大；clamp 在下落带底，触底即加速消散。
+            particles[i].vy += particles[i].gravity * CGFloat(dt)
             particles[i].x += particles[i].vx * CGFloat(dt)
             particles[i].y += particles[i].vy * CGFloat(dt)
+            if particles[i].y > bandBottom {
+                particles[i].y = bandBottom
+                particles[i].age += dt * 3
+            }
             particles[i].age += dt
             particles[i].angle += particles[i].spin * dt
         }
@@ -203,8 +212,8 @@ public final class AfterglowView: NSView {
         appendCapsule(ctx, from: start, to: end, radius: halfWidth)
         ctx.clip()
         let colors = [
-            theme.glow.withAlphaComponent(0.25).cgColor,
-            theme.accent.withAlphaComponent(0.9).cgColor,
+            theme.glow.withAlphaComponent(0.18).cgColor,
+            theme.accent.withAlphaComponent(0.85).cgColor,
         ] as CFArray
         if let gradient = CGGradient(
             colorsSpace: CGColorSpaceCreateDeviceRGB(),
@@ -215,10 +224,10 @@ public final class AfterglowView: NSView {
         }
         ctx.restoreGState()
 
-        // 头部微光：先暗底 halo 再主题 glow
-        radial(center: end, radius: 11,
-               color: theme.outlineColor.withAlphaComponent(0.45), in: ctx)
+        // 头部微光：先暗底 halo 再主题 glow（v0.4 半径 11/9 → 9/7）
         radial(center: end, radius: 9,
+               color: theme.outlineColor.withAlphaComponent(0.45), in: ctx)
+        radial(center: end, radius: 7,
                color: theme.glow.withAlphaComponent(0.5), in: ctx)
         ctx.restoreGState()
     }
@@ -248,7 +257,8 @@ public final class AfterglowView: NSView {
 
     private func drawAfterglowBar(in ctx: CGContext) {
         let width = max(2, barLength * energy)
-        let rect = NSRect(x: baseX, y: baseY - 12, width: width, height: 2.4)
+        // v0.4：余韵条从 baseY-12（落在文本行内）下移到 baseY+6，高度 2.4 → 2.0。
+        let rect = NSRect(x: baseX, y: baseY + 6, width: width, height: 2.0)
 
         // 1A：深色圆角底（宽度 +1.6）
         theme.outlineColor.setFill()
@@ -260,26 +270,27 @@ public final class AfterglowView: NSView {
         theme.glow.withAlphaComponent(theme.barOpacity * energy).setFill()
         NSBezierPath(roundedRect: rect, xRadius: 1.2, yRadius: 1.2).fill()
 
-        // 缓慢呼吸的柔光底（先暗 halo 再主题 glow）
-        radial(center: CGPoint(x: baseX + width / 2, y: baseY - 11),
+        // 缓慢呼吸的柔光底：baseY-11 → baseY+7，呼吸 alpha 0.10 → 0.08。
+        radial(center: CGPoint(x: baseX + width / 2, y: baseY + 7),
                radius: max(6, width / 2),
                color: theme.outlineColor.withAlphaComponent(0.30 * energy),
                in: ctx)
-        radial(center: CGPoint(x: baseX + width / 2, y: baseY - 11),
+        radial(center: CGPoint(x: baseX + width / 2, y: baseY + 7),
                radius: max(6, width / 2),
-               color: theme.glow.withAlphaComponent(0.10 * energy),
+               color: theme.glow.withAlphaComponent(0.08 * energy),
                in: ctx)
     }
 
     private func drawMicroGlow(_ glow: MicroGlow, in ctx: CGContext) {
         let progress = CGFloat(glow.age / 0.6)
-        let alpha = (1 - progress) * 0.55
+        // v0.4：微光半径 8+10p → 7+8p，alpha 0.55 → 0.45（内层同比收紧）。
+        let alpha = (1 - progress) * 0.45
         radial(center: CGPoint(x: glow.x, y: glow.y),
-               radius: 8 + progress * 10,
+               radius: 7 + progress * 8,
                color: theme.outlineColor.withAlphaComponent(alpha * 0.6),
                in: ctx)
         radial(center: CGPoint(x: glow.x, y: glow.y),
-               radius: 7 + progress * 9,
+               radius: 6 + progress * 7,
                color: theme.glow.withAlphaComponent(alpha),
                in: ctx)
     }
@@ -294,7 +305,10 @@ public final class AfterglowView: NSView {
 
     private func drawParticle(_ p: Particle, in ctx: CGContext) {
         let lifeProgress = p.age / p.lifetime
-        let alpha = CGFloat(min(1, (1 - lifeProgress) * 1.4)) * 0.75
+        // v0.4：越接近下落带底部越淡，触底前已消散（配合 tick 的 y clamp）。
+        let bandProgress = max(0, (p.y - baseY) / TrailGeometry.particleBandBottom)
+        let bottomFade = CGFloat(min(1, max(0, (1 - bandProgress) * 2.2)))
+        let alpha = CGFloat(min(1, (1 - lifeProgress) * 1.4)) * 0.75 * bottomFade
         let center = CGPoint(x: p.x, y: p.y)
         let color = theme.accent.withAlphaComponent(alpha)
 
@@ -319,19 +333,20 @@ public final class AfterglowView: NSView {
                 )),
                 with: color
             )
-            // 尾鳍扫出的涟漪
+            // v0.4：锦鲤最快下沉，涟漪移到鱼体下方
             let ripple = theme.glow.withAlphaComponent(alpha * 0.35)
             ripple.setStroke()
             let ring = NSBezierPath(ovalIn: NSRect(
-                x: center.x - p.size * 3, y: center.y - p.size * 1.6,
+                x: center.x - p.size * 3, y: center.y + p.size * 0.3,
                 width: p.size * 5, height: p.size * 3.2
             ))
             ring.lineWidth = 0.8
             ring.stroke()
 
         case .vine:
+            // v0.4：垂丝从轨迹线（p.x, baseY）垂下，不进入文本行。
             let stem = NSBezierPath()
-            stem.move(to: NSPoint(x: baseX, y: baseY - 10))
+            stem.move(to: NSPoint(x: p.x, y: baseY))
             stem.line(to: center)
             theme.outlineColor.withAlphaComponent(alpha * 0.7).setStroke()
             stem.lineWidth = 2
@@ -370,15 +385,10 @@ public final class AfterglowView: NSView {
     }
 
     private func drawBubble(_ bubble: Bubble, in ctx: CGContext) {
-        let t = bubble.duration > 0
-            ? (Date.timeIntervalSinceReferenceDate - bubble.startedAt) / bubble.duration
-            : 1
-        guard t >= 0, t <= 1 else { return }
-        // 起势—停留—收束
-        let alpha: CGFloat
-        if t < 0.18 { alpha = CGFloat(t / 0.18) }
-        else if t > 0.72 { alpha = CGFloat((1 - t) / 0.28) }
-        else { alpha = 1 }
+        let elapsed = Date.timeIntervalSinceReferenceDate - bubble.startedAt
+        // v0.4：起势 0.18 / 停留 4.32 / 收束 0.5 的分段 alpha，不再全程线性衰减。
+        let alpha = CGFloat(ReminderTiming.alpha(elapsed: elapsed, duration: bubble.duration))
+        guard alpha > 0 else { return }
 
         let font = NSFont.systemFont(ofSize: 11, weight: .medium)
         let textWidth = NSString(string: bubble.text).size(withAttributes: [.font: font]).width
@@ -434,36 +444,36 @@ public final class AfterglowView: NSView {
     private func makeParticle() -> Particle {
         let speed = theme.driftSpeed
         let size = theme.particleSize * CGFloat.random(in: 0.75...1.25)
-        var vx: CGFloat = 0
-        var vy: CGFloat = 0
 
-        switch theme.style {
-        case .petals:
-            vx = CGFloat.random(in: -speed * 0.45...speed * 0.45)
-            vy = -abs(speed * CGFloat.random(in: 0.6...1.1))
-        case .koi:
-            vx = speed * CGFloat.random(in: 0.8...1.2)
-            vy = CGFloat.random(in: -2...2)
-        case .vine:
-            vx = CGFloat.random(in: 0.5...2.5)
-            vy = -abs(speed * CGFloat.random(in: 0.3...0.6))
-        case .firefly:
-            vx = CGFloat.random(in: -speed...speed)
-            vy = -abs(speed * CGFloat.random(in: 0.2...0.7))
-        case .snow:
-            vx = speed * 0.55
-            vy = speed * CGFloat.random(in: 0.5...0.9)
+        // v0.4：沿轨迹线散布、偏头部 t = 1-(1-u)²；y 恒在线下 baseY+random(0...2)。
+        let u = CGFloat.random(in: 0...1)
+        let t = 1 - (1 - u) * (1 - u)
+        let x: CGFloat
+        if let start = trailStart, let end = trailEnd, abs(end.x - start.x) > 0.5 {
+            x = start.x + (end.x - start.x) * t
+        } else {
+            x = baseX
         }
+        let y = baseY + CGFloat.random(in: 0...2)
+
+        // vy0 必须为正（面板 isFlipped，正方向朝下），重力在 tick 中累加。
+        let vx: CGFloat
+        switch theme.style {
+        case .snow:
+            vx = speed * 0.35          // 细雪斜落
+        default:
+            vx = CGFloat.random(in: -0.5...0.5) * speed
+        }
+        let vy = CGFloat.random(in: 2...6)
+        let spinRange: Double = theme.style == .petals ? 0.7 : 1.2
 
         return Particle(
-            x: baseX + CGFloat.random(in: -3...3),
-            y: baseY + CGFloat.random(in: -2...2),
-            vx: vx, vy: vy,
+            x: x, y: y, vx: vx, vy: vy, gravity: theme.fallGravity,
             age: 0,
-            lifetime: theme.particleLifetime * Double(CGFloat.random(in: 0.8...1.2)),
+            lifetime: theme.particleLifetime * Double(CGFloat.random(in: 0.9...1.1)),
             size: size,
             angle: Double.random(in: 0...(2 * .pi)),
-            spin: Double.random(in: -1.2...1.2),
+            spin: Double.random(in: -spinRange...spinRange),
             phase: Double.random(in: 0...(2 * .pi))
         )
     }
