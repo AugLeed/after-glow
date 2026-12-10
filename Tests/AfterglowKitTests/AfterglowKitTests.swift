@@ -952,6 +952,19 @@ final class AfterglowKitTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: temp) }
         let settings = AppSettings(directory: temp)
         XCTAssertEqual(settings.bubbleDurationSeconds, 5.0)
+
+        // 回归（真机 EXC_BAD_ACCESS）：didSet 内自赋值会递归触发 didSet 导致闪退。
+        // 连续赋值多次必须不崩、不递归，且值被正确保存。
+        for value in [2.0, 3.5, 6.0, 4.0, 2.5, 5.5] {
+            settings.bubbleDurationSeconds = value
+            XCTAssertEqual(settings.bubbleDurationSeconds, value)
+        }
+        settings.flush()
+        let reloaded = AppSettings(directory: temp)
+        XCTAssertEqual(reloaded.bubbleDurationSeconds, 5.5)
+        // 越界值由 effectiveDuration clamp 兜底，而不是在 didSet 自赋值。
+        XCTAssertEqual(effectiveDuration(global: 99), 6)
+        XCTAssertEqual(effectiveDuration(global: -1), 2)
     }
 
     // MARK: - v0.6.1 气泡面板尺寸 / 顶边不变量（两个已定位 bug 的回归）

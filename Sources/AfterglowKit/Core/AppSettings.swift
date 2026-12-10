@@ -120,12 +120,12 @@ public final class AppSettings: ObservableObject {
     @Published public var trailPauseSeconds: Double {
         didSet { persist() }
     }
-    /// v0.6 全局气泡时长（2–6s），越界值写回时 clamp。
+    /// v0.6 全局气泡时长（2–6s）。
+    /// 注意：didSet 内不可给自己赋值——那会递归触发 didSet 导致闪退
+    /// （真机 EXC_BAD_ACCESS，栈为 didset→setter→didset 无限循环）。
+    /// 范围约束由 slider(2...6) 与 effectiveDuration 的 clamp 兜底，这里只负责持久化。
     @Published public var bubbleDurationSeconds: Double {
-        didSet {
-            bubbleDurationSeconds = min(6, max(2, bubbleDurationSeconds))
-            persist()
-        }
+        didSet { persist() }
     }
 
     /// 本次启动迁移了多少条旧默认 2.6s 提醒；仅内存计数，schema 版本负责“只跑一次”。
